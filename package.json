@@ -1,6 +1,6 @@
 {
   "name": "ghost-paw",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "GhostPaw — Background non-focus-stealing computer-use & multi-sub-agent parallel Neon Hollow cursor engine for DeepSeek Harness (dsh), Claude Code, OpenAI Codex, Antigravity, Cursor, and Windsurf.",
   "type": "module",
   "license": "MIT",

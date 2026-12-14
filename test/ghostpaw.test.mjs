@@ -120,7 +120,7 @@ test('4. DSH market-index.json conforms to @deepseek-ai/dsh-plugin-market Format
   assert.ok(Array.isArray(marketJson.objects) && marketJson.objects.length === 1)
   const obj = marketJson.objects[0]
   assert.equal(obj.name, 'ghost-paw')
-  assert.equal(obj.version, '0.1.0')
+  assert.equal(obj.version, '0.1.1')
   assert.ok(obj.locales['zh-CN'].title.includes('GhostPaw'))
   assert.ok(obj.locales['en-US'].title.includes('GhostPaw'))
 })
@@ -140,4 +140,44 @@ test('5. macOS Universal native helper (ghostpaw-macos-helper) is bundled and fu
     assert.equal(statusRes.data.platform, 'macos')
     assert.ok(statusRes.data.trusted === true || statusRes.data.trusted === 1 || statusRes.data.trusted === false || statusRes.data.trusted === 0)
   }
+})
+
+test('6. Windows GhostPawWin32BgV5 occluded Chromium passthrough invariants & computer-use async error propagation', () => {
+  const adDist = readFileSync(join(ROOT, 'dist', 'agent-desktop', 'index.js'), 'utf8')
+  const cuDist = readFileSync(join(ROOT, 'dist', 'computer-use', 'index.js'), 'utf8')
+
+  // Extract generated PowerShell script from compiled dist
+  const start = adDist.indexOf('const psScript = `')
+  const end = adDist.indexOf('if (win32BgScriptEnsuredVersion !== WIN32_BG_SCRIPT_VERSION', start)
+  assert.ok(start > 0 && end > start, 'psScript template must exist in compiled agent-desktop')
+  const ps = new Function('WIN32_BG_SCRIPT_VERSION', adDist.slice(start, end) + '\nreturn psScript;')('v5.0')
+
+  assert.ok(ps.includes('public static class GhostPawWin32BgV5'), 'Must upgrade helper class to GhostPawWin32BgV5')
+  assert.ok(!ps.includes('GhostPawWin32BgV4'), 'Must not leave stale GhostPawWin32BgV4 references')
+  assert.ok(ps.includes('SetProcessDpiAwarenessContext(new IntPtr(-4))'), 'Must enable Per-Monitor V2 DPI awareness')
+  assert.ok(ps.includes('!IsWindowEnabled(child)'), 'ResolveDeepestChild must skip WS_DISABLED children')
+  assert.ok(ps.includes('Intermediate D3D Window'), 'ResolveDeepestChild must exclude Intermediate D3D Window black hole')
+  assert.ok(ps.includes('BeginChromiumGhostWake('), 'Must zero-flicker ghost-wake 100%-occluded Chromium windows')
+  assert.ok(ps.includes('EndChromiumGhostWake('), 'Must guarantee restoration in finally block')
+  assert.ok(ps.includes('GetNearestVisibleWindowAbove('), 'Must anchor Z-order against real visible window above')
+  assert.ok(ps.includes('IsZoomed($rootHwnd)'), 'restore_no_activate must handle maximized windows too')
+  assert.ok(ps.includes("action -eq 'hold_chromium_wake'"), 'Must support hold_chromium_wake for occluded UIA recovery')
+  assert.ok(ps.includes('win32-bg-os-hotkey-unsupported'), 'Must explicitly reject OS-global Alt+Tab in background passthrough')
+
+  // Validate C# brace balance
+  const csStart = ps.indexOf('$csCode = @"\n') + '$csCode = @"\n'.length
+  const csEnd = ps.indexOf('\n"@', csStart)
+  const cs = ps.slice(csStart, csEnd)
+  let depth = 0
+  for (const ch of cs) {
+    if (ch === '{') depth++
+    else if (ch === '}') depth--
+    assert.ok(depth >= 0, 'C# brace depth must never go negative')
+  }
+  assert.equal(depth, 0, 'C# braces must be balanced')
+
+  // Validate computer-use async dispatch & error propagation
+  assert.ok(cuDist.includes('executeWindowsBackgroundPointActionAsync'), 'computer-use must dispatch Win32 bg actions asynchronously')
+  assert.ok(cuDist.includes('ok: actionOk'), 'computer-use must propagate bgRes.ok failures instead of hardcoding ok: true')
+  assert.ok(cuDist.includes('后台透传落点'), 'computer-use summary must clarify occluded target HWND vs foreground desktop screenshot')
 })

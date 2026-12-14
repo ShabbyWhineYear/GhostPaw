@@ -21,6 +21,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import {
   executeAgentDesktopAction as staticExecuteAgentDesktopAction,
   executeWindowsBackgroundPointAction as staticExecuteWindowsBackgroundPointAction,
+  executeWindowsBackgroundPointActionAsync as staticExecuteWindowsBackgroundPointActionAsync,
   findBestRefAtPoint as staticFindBestRefAtPoint,
   presentDesktopActionCursor as staticPresentDesktopActionCursor,
   sanitizeLosslessJson,
@@ -69,6 +70,7 @@ function getAgentDesktopRuntime() {
     | {
         executeAgentDesktopAction?: typeof staticExecuteAgentDesktopAction
         executeWindowsBackgroundPointAction?: typeof staticExecuteWindowsBackgroundPointAction
+        executeWindowsBackgroundPointActionAsync?: typeof staticExecuteWindowsBackgroundPointActionAsync
         findBestRefAtPoint?: typeof staticFindBestRefAtPoint
         matchWindowsAppCandidate?: typeof fallbackMatchWindowsApp
         presentDesktopActionCursor?: typeof staticPresentDesktopActionCursor
@@ -78,6 +80,12 @@ function getAgentDesktopRuntime() {
     executeAgentDesktopAction: rt?.executeAgentDesktopAction ?? staticExecuteAgentDesktopAction,
     executeWindowsBackgroundPointAction:
       rt?.executeWindowsBackgroundPointAction ?? staticExecuteWindowsBackgroundPointAction,
+    executeWindowsBackgroundPointActionAsync:
+      rt?.executeWindowsBackgroundPointActionAsync ??
+      (rt?.executeWindowsBackgroundPointAction
+        ? async (opts: Parameters<typeof staticExecuteWindowsBackgroundPointAction>[0]) =>
+            rt.executeWindowsBackgroundPointAction!(opts)
+        : staticExecuteWindowsBackgroundPointActionAsync),
     findBestRefAtPoint: rt?.findBestRefAtPoint ?? staticFindBestRefAtPoint,
     matchWindowsAppCandidate: rt?.matchWindowsAppCandidate ?? fallbackMatchWindowsApp,
     presentDesktopActionCursor: rt?.presentDesktopActionCursor ?? staticPresentDesktopActionCursor,
@@ -1538,7 +1546,20 @@ export function applyComputerUseTool(ctx: Context): void {
         args.autoScreenshot ??
         (args.action !== 'cursor_position' && args.action !== 'list_windows')
 
+      let actionOk = true
       let actionDesc = ''
+      let bgDeliveryMeta:
+        | {
+            readonly hwnd?: number
+            readonly rootHwnd?: number
+            readonly targetClass?: string
+            readonly windowTitle?: string
+            readonly clientX?: number
+            readonly clientY?: number
+            readonly ghostWake?: boolean
+            readonly wakeMs?: number
+          }
+        | undefined
       let matchedWindows: DesktopWindowInfo[] | undefined
       const curVirtualPos = agentCtx.virtualCursor ?? lastVirtualCursor
       const curTargetApp = agentCtx.targetApp ?? lastBackgroundTargetApp
@@ -1594,13 +1615,22 @@ export function applyComputerUseTool(ctx: Context): void {
           lastVirtualCursor = { x: winCenterX, y: winCenterY }
 
           if (useWinBg) {
-            const bgRes = await adRuntime.executeWindowsBackgroundPointAction({
+            const bgRes = await adRuntime.executeWindowsBackgroundPointActionAsync({
               action: 'restore_no_activate',
               windowHandle: targetWin.handle,
               app: targetWin.title,
             })
+            actionOk = bgRes.ok
+            bgDeliveryMeta = {
+              hwnd: bgRes.hwnd ?? targetWin.handle,
+              rootHwnd: bgRes.rootHwnd ?? targetWin.handle,
+              targetClass: bgRes.targetClass,
+              windowTitle: bgRes.windowTitle ?? targetWin.title,
+            }
             await sleepMs(Math.min(180, settleMs))
-            actionDesc = `已在后台锁定目标窗口 "${targetWin.title}" (handle=${targetWin.handle}, rect=${targetWin.rect.x},${targetWin.rect.y} ${targetWin.rect.width}x${targetWin.rect.height}, 后台无感模式=${bgRes.detail}，未改变窗口 Z 序且未抢占用户前台窗口焦点)`
+            actionDesc = bgRes.ok
+              ? `已在后台锁定目标窗口 "${targetWin.title}" (handle=${targetWin.handle}, rect=${targetWin.rect.x},${targetWin.rect.y} ${targetWin.rect.width}x${targetWin.rect.height}, 后台无感模式=${bgRes.detail}，未改变窗口 Z 序且未抢占用户前台窗口焦点)`
+              : `⚠️ 后台锁定目标窗口 "${targetWin.title}" 失败 [${bgRes.method}: ${bgRes.detail}]`
             break
           }
 
@@ -1677,7 +1707,7 @@ export function applyComputerUseTool(ctx: Context): void {
           }).catch(() => {})
 
           if (useWinBg) {
-            const bgRes = await adRuntime.executeWindowsBackgroundPointAction({
+            const bgRes = await adRuntime.executeWindowsBackgroundPointActionAsync({
               action: args.action === 'middle_click' ? 'left_click' : args.action,
               x: clickPos.x,
               y: clickPos.y,
@@ -1687,7 +1717,20 @@ export function applyComputerUseTool(ctx: Context): void {
               elementRole: matchedRef?.role,
               automationId: matchedRef?.automationId,
             })
-            actionDesc = `已通过 Agent-Desktop 后台遮挡透传引擎在 (${clickPos.x}, ${clickPos.y}) 执行 ${args.action} [${bgRes.method}: ${bgRes.detail}]（未抢占系统物理鼠标与前台焦点）`
+            actionOk = bgRes.ok
+            bgDeliveryMeta = {
+              hwnd: bgRes.hwnd,
+              rootHwnd: bgRes.rootHwnd ?? curTargetHwnd,
+              targetClass: bgRes.targetClass,
+              windowTitle: bgRes.windowTitle ?? curTargetApp,
+              clientX: bgRes.clientX,
+              clientY: bgRes.clientY,
+              ghostWake: bgRes.ghostWake,
+              wakeMs: bgRes.wakeMs,
+            }
+            actionDesc = bgRes.ok
+              ? `已通过 Agent-Desktop 后台遮挡透传引擎在 (${clickPos.x}, ${clickPos.y}) 执行 ${args.action} [${bgRes.method}: ${bgRes.detail}${bgRes.ghostWake ? ` · 零闪烁唤醒全遮挡Chromium(${bgRes.wakeMs ?? 0}ms)` : ''}]（未抢占系统物理鼠标与前台焦点）`
+              : `⚠️ Agent-Desktop 后台遮挡透传在 (${clickPos.x}, ${clickPos.y}) 执行 ${args.action} 失败 [${bgRes.method}: ${bgRes.detail}]`
             lastActionMarker = { x: clickPos.x, y: clickPos.y, label: args.action }
             await sleepMs(settleMs)
             break
@@ -1732,13 +1775,14 @@ export function applyComputerUseTool(ctx: Context): void {
           }).catch(() => {})
           if (useWinBg) {
             if (state === 'down') {
-              await adRuntime.executeWindowsBackgroundPointAction({
+              const bgDown = await adRuntime.executeWindowsBackgroundPointActionAsync({
                 action: 'left_click',
                 x: curPos.x,
                 y: curPos.y,
                 app: curTargetApp,
                 windowHandle: curTargetHwnd,
               })
+              actionOk = bgDown.ok
             }
             lastActionMarker = { x: curPos.x, y: curPos.y, label: args.action }
             await sleepMs(Math.min(150, settleMs))
@@ -1816,7 +1860,7 @@ export function applyComputerUseTool(ctx: Context): void {
             agentId: runtimeAgentId,
           }).catch(() => {})
           if (useWinBg) {
-            const bgScroll = await adRuntime.executeWindowsBackgroundPointAction({
+            const bgScroll = await adRuntime.executeWindowsBackgroundPointActionAsync({
               action: 'scroll',
               x: scrollPos.x,
               y: scrollPos.y,
@@ -1825,9 +1869,22 @@ export function applyComputerUseTool(ctx: Context): void {
               app: curTargetApp,
               windowHandle: curTargetHwnd,
             })
+            actionOk = bgScroll.ok
+            bgDeliveryMeta = {
+              hwnd: bgScroll.hwnd,
+              rootHwnd: bgScroll.rootHwnd ?? curTargetHwnd,
+              targetClass: bgScroll.targetClass,
+              windowTitle: bgScroll.windowTitle ?? curTargetApp,
+              clientX: bgScroll.clientX,
+              clientY: bgScroll.clientY,
+              ghostWake: bgScroll.ghostWake,
+              wakeMs: bgScroll.wakeMs,
+            }
             lastActionMarker = { x: scrollPos.x, y: scrollPos.y, label: `scroll_${dir}` }
             await sleepMs(settleMs)
-            actionDesc = `已在后台 (${scrollPos.x}, ${scrollPos.y}) 向 ${dir} 滚动 ${amount} 刻度 [${bgScroll.detail}]`
+            actionDesc = bgScroll.ok
+              ? `已在后台 (${scrollPos.x}, ${scrollPos.y}) 向 ${dir} 滚动 ${amount} 刻度 [${bgScroll.detail}]`
+              : `⚠️ 后台滚动失败 [${bgScroll.method}: ${bgScroll.detail}]`
             break
           }
           if (targetPt) {
@@ -1865,7 +1922,7 @@ export function applyComputerUseTool(ctx: Context): void {
           }).catch(() => {})
 
           if (useWinBg) {
-            const bgType = await adRuntime.executeWindowsBackgroundPointAction({
+            const bgType = await adRuntime.executeWindowsBackgroundPointActionAsync({
               action: 'type',
               x: typePos.x,
               y: typePos.y,
@@ -1875,10 +1932,23 @@ export function applyComputerUseTool(ctx: Context): void {
               app: curTargetApp,
               windowHandle: curTargetHwnd,
             })
+            actionOk = bgType.ok
+            bgDeliveryMeta = {
+              hwnd: bgType.hwnd,
+              rootHwnd: bgType.rootHwnd ?? curTargetHwnd,
+              targetClass: bgType.targetClass,
+              windowTitle: bgType.windowTitle ?? curTargetApp,
+              clientX: bgType.clientX,
+              clientY: bgType.clientY,
+              ghostWake: bgType.ghostWake,
+              wakeMs: bgType.wakeMs,
+            }
             lastActionMarker = { x: typePos.x, y: typePos.y, label: 'type' }
             await sleepMs(settleMs)
             const preview = args.text.length > 40 ? `${args.text.slice(0, 40)}...` : args.text
-            actionDesc = `已在后台向 (${typePos.x}, ${typePos.y}) 无感透传输入文本 ${JSON.stringify(preview)} [${bgType.method}: ${bgType.detail}]（未抢占系统物理鼠标与前台焦点）`
+            actionDesc = bgType.ok
+              ? `已在后台向 (${typePos.x}, ${typePos.y}) 无感透传输入文本 ${JSON.stringify(preview)} [${bgType.method}: ${bgType.detail}]（未抢占系统物理鼠标与前台焦点）`
+              : `⚠️ 后台透传输入文本失败 [${bgType.method}: ${bgType.detail}]`
             break
           }
 
@@ -1912,7 +1982,7 @@ export function applyComputerUseTool(ctx: Context): void {
             agentId: runtimeAgentId,
           }).catch(() => {})
           if (useWinBg) {
-            const bgKey = await adRuntime.executeWindowsBackgroundPointAction({
+            const bgKey = await adRuntime.executeWindowsBackgroundPointActionAsync({
               action: args.action,
               key: combo.rawLabel,
               x: keyPos.x,
@@ -1920,8 +1990,19 @@ export function applyComputerUseTool(ctx: Context): void {
               app: curTargetApp,
               windowHandle: curTargetHwnd,
             })
+            actionOk = bgKey.ok
+            bgDeliveryMeta = {
+              hwnd: bgKey.hwnd,
+              rootHwnd: bgKey.rootHwnd ?? curTargetHwnd,
+              targetClass: bgKey.targetClass,
+              windowTitle: bgKey.windowTitle ?? curTargetApp,
+              ghostWake: bgKey.ghostWake,
+              wakeMs: bgKey.wakeMs,
+            }
             await sleepMs(settleMs)
-            actionDesc = `已在后台透传触发按键: ${combo.rawLabel} [${bgKey.detail}]`
+            actionDesc = bgKey.ok
+              ? `已在后台透传触发按键: ${combo.rawLabel} [${bgKey.detail}]`
+              : `⚠️ 后台透传按键 ${combo.rawLabel} 失败 [${bgKey.method}: ${bgKey.detail}]`
             break
           }
           if (combo.modifiers.length > 0) {
@@ -1971,6 +2052,18 @@ export function applyComputerUseTool(ctx: Context): void {
         `🖥️ [Computer Use] ${actionDesc}`,
         `- 逻辑屏幕分辨率: ${screenSize.width}x${screenSize.height} | 当前虚拟/鼠标坐标: (${finalCursor.x}, ${finalCursor.y})${activeWindowTitle ? ` | 当前焦点窗口: "${activeWindowTitle}"` : ''}`,
       ]
+      if (useWinBg && bgDeliveryMeta && (bgDeliveryMeta.hwnd || bgDeliveryMeta.rootHwnd)) {
+        const winIdHint = bgDeliveryMeta.rootHwnd ? `w-${bgDeliveryMeta.rootHwnd}` : bgDeliveryMeta.hwnd ? `w-${bgDeliveryMeta.hwnd}` : ''
+        const clientPart =
+          typeof bgDeliveryMeta.clientX === 'number' && typeof bgDeliveryMeta.clientY === 'number'
+            ? ` | client=(${bgDeliveryMeta.clientX}, ${bgDeliveryMeta.clientY})`
+            : ''
+        const clsPart = bgDeliveryMeta.targetClass ? ` [${bgDeliveryMeta.targetClass}]` : ''
+        const wakePart = bgDeliveryMeta.ghostWake ? ` | 已自动零闪烁唤醒全遮挡窗口(${bgDeliveryMeta.wakeMs ?? 0}ms)` : ''
+        summaryLines.push(
+          `- 后台透传落点: 目标窗口 "${bgDeliveryMeta.windowTitle || curTargetApp || 'HWND'}" hwnd=${bgDeliveryMeta.hwnd ?? bgDeliveryMeta.rootHwnd}${clsPart}${clientPart}${wakePart}（下方全屏截图显示未被打扰的前台桌面，红圈仅标示屏幕坐标，并非点到前台窗口；核对后台窗口画面请调用 agent_desktop(action="screenshot"${winIdHint ? `, windowId="${winIdHint}"` : ''})）`,
+        )
+      }
       if (shotInfo) {
         summaryLines.push(
           `- 多模态截图: ${shotInfo.screenshotSize.width}x${shotInfo.screenshotSize.height} (坐标标尺与鼠标像素 1:1 对应${lastActionMarker ? `，红圈准星标示最近落点 (${lastActionMarker.x}, ${lastActionMarker.y})` : ''}，本地路径: ${shotInfo.screenshotPath})`,
@@ -1978,7 +2071,7 @@ export function applyComputerUseTool(ctx: Context): void {
       }
 
       return sanitizeLosslessJson({
-        ok: true,
+        ok: actionOk,
         action: args.action,
         summary: summaryLines.join('\n'),
         driver: 'libnut-native-cpp',

@@ -1,10 +1,10 @@
 {
   "format": 1,
-  "updatedAt": "2026-11-09T04:30:00.000Z",
+  "updatedAt": "2026-12-14T03:30:00.000Z",
   "objects": [
     {
       "name": "ghost-paw",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "GhostPaw — Background non-focus-stealing computer-use & multi-sub-agent parallel Neon Hollow cursor engine (supports occluded window passthrough click/type, background app launch, and independent sub-agent cursors).",
       "author": {
         "name": "ShabbyWhineYear",

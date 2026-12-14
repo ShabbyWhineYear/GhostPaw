@@ -1595,10 +1595,12 @@ export interface WindowsBackgroundPointActionOptions {
     | 'launch_background'
     | 'move_window_background'
     | 'resize_window_background'
+    | 'hold_chromium_wake'
   readonly x?: number
   readonly y?: number
   readonly width?: number
   readonly height?: number
+  readonly holdTimeoutMs?: number
   readonly hasExplicitCoord?: boolean
   readonly text?: string
   readonly clearFirst?: boolean
@@ -1622,6 +1624,10 @@ export interface WindowsBackgroundPointActionResult {
   readonly elementRole?: string
   readonly automationId?: string
   readonly hwnd?: number
+  readonly rootHwnd?: number
+  readonly targetClass?: string
+  readonly ghostWake?: boolean
+  readonly wakeMs?: number
   readonly screenX?: number
   readonly screenY?: number
   readonly clientX?: number
@@ -1699,15 +1705,17 @@ export function parseWindowHandleFromId(windowId?: string): number | undefined {
   return undefined
 }
 
-const WIN32_BG_SCRIPT_VERSION = 'v4.5'
+const WIN32_BG_SCRIPT_VERSION = 'v5.0'
 
 /**
- * Windows 100% 后台遮挡穿透引擎 (`GhostPawWin32BgV4`)：
- * - **彻底零焦点争抢、零 Z 序变动**：
- *   1) 对 Windows 11 UWP 计算器 (`CalculatorApp.exe` / `Windows.UI.Core.CoreWindow`)，直接将按钮点击映射为向 `CoreWindow` 子句柄投递 `PostMessageW(coreHwnd, WM_KEYDOWN, vk, 1)`，彻底绕过 UWP XAML `InvokePattern.Invoke()` 内部强制激活窗口的底层缺陷，实现 0ms 零焦点闪烁后台计算；
- *   2) 对其他 UIA 模式调用（`Invoke()` / `Select()` / `Toggle()` / `Expand()` / `SetValue()`），在调用前后锁定 `GetForegroundWindow()` 与 `GW_HWNDPREV` Z 序，微秒级原位恢复窗口层级与用户前台焦点；
- *   3) 对 `launch_background` 新启动的 UWP/WinUI 窗口，高频轮询并在窗口句柄出现瞬间将其置于原前台窗口下层 (`SetWindowPos(..., SWP_NOACTIVATE)`) 且锁死原前台焦点；
- *   4) 对 Windows 11 记事本 (`RichEditD2DPT`) 等编辑控件，优先使用 `EM_SETSEL` + `EM_REPLACESEL` 无焦点后台写入。
+ * Windows 100% 后台遮挡穿透引擎 (`GhostPawWin32BgV5`)：
+ * - **彻底零焦点争抢、零 Z 序变动、零全遮挡 Chromium 黑洞**：
+ *   1) 启动即开启 Per-Monitor V2 DPI 感知 (`SetProcessDpiAwarenessContext(-4)`)，多屏混 DPI (如 100% + 175%) 坐标 1:1 对齐；
+ *   2) 彻底排除禁用子句柄 (`!IsWindowEnabled`) 与 Chromium/Electron GPU 渲染占位句柄 (`Intermediate D3D Window`)，防止 `PostMessageW` 落入 GPU 进程黑洞；
+ *   3) 对 100% 被遮蔽导致 `NativeWindowOcclusionTrackerWin` 休眠的 Chromium/Electron 窗口 (`Chrome_RenderWidgetHostHWND` 被隐藏或整窗被完全覆盖)，采用零闪烁隐形唤醒 (`Hide Intermediate D3D` + `WS_EX_LAYERED alpha=1 | WS_EX_TRANSPARENT` + `SWP_NOACTIVATE` + 1px 触发重算 -> 投递消息 -> `finally` 严密归位至原可见上层窗口之下并恢复样式)，全程 0% 视觉闪烁、0 焦点抢占、0 物理鼠标移动；
+ *   4) 对 Windows 11 UWP 计算器 (`CalculatorApp.exe` / `Windows.UI.Core.CoreWindow`)，直接将按钮点击映射为向 `CoreWindow` 子句柄投递 `PostMessageW(coreHwnd, WM_KEYDOWN, vk, 1)`，彻底绕过 UWP XAML `InvokePattern.Invoke()` 内部强制激活窗口的底层缺陷；
+ *   5) 对 Windows 11 记事本 (`RichEditD2DPT`) 等编辑控件，优先使用 `EM_SETSEL` + `EM_REPLACESEL` 无焦点后台写入；
+ *   6) `restore_no_activate` 同时兼容最小化 (`IsIconic`) 与最大化 (`IsZoomed`) 窗口的后台无感还原；支持 `hold_chromium_wake` 协助 `snapshot`/`find` 自动唤醒全遮挡 Chromium UIA 树。
  */
 let win32BgScriptEnsuredVersion = ''
 
@@ -1748,15 +1756,33 @@ using System.Diagnostics;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
-public static class GhostPawWin32BgV4 {
+public static class GhostPawWin32BgV5 {
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X; public int Y; }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
+    public class GhostWakeState {
+        public bool Active;
+        public IntPtr RootHwnd;
+        public IntPtr D3dHwnd;
+        public bool D3dWasVisible;
+        public int OrigExStyle;
+        public bool HadLayered;
+        public uint OrigCrKey;
+        public byte OrigAlpha;
+        public uint OrigLwaFlags;
+        public IntPtr OrigAbove;
+        public IntPtr PrevFg;
+        public IntPtr TopNormalBefore;
+        public bool WokeRwh;
+        public int WakeMs;
+    }
+
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
     [DllImport("user32.dll")] public static extern IntPtr ChildWindowFromPointEx(IntPtr hwndParent, POINT pt, uint uFlags);
     [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
@@ -1765,7 +1791,9 @@ public static class GhostPawWin32BgV4 {
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -1782,8 +1810,18 @@ public static class GhostPawWin32BgV4 {
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll")] public static extern int SetWindowLongW(IntPtr hWnd, int nIndex, int dwNewLong);
+    [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr hWnd, uint crKey, byte bAlpha, uint dwFlags);
+    [DllImport("user32.dll")] public static extern bool GetLayeredWindowAttributes(IntPtr hWnd, out uint pcrKey, out byte pbAlpha, out uint pdwFlags);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr ShellExecuteW(IntPtr hwnd, string lpOperation, string lpFile, string lpParameters, string lpDirectory, int nShowCmd);
+
+    public static void TryEnablePerMonitorDpiAwareness() {
+        try {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+            SetProcessDpiAwarenessContext(new IntPtr(-4));
+        } catch {}
+    }
 
     public static bool IsCloaked(IntPtr hWnd) {
         if (hWnd == IntPtr.Zero) return false;
@@ -1823,6 +1861,259 @@ public static class GhostPawWin32BgV4 {
         StringBuilder sb = new StringBuilder(256);
         GetClassNameW(hWnd, sb, 256);
         return sb.ToString();
+    }
+
+    public static bool IsNonInputRenderChildClass(string cls) {
+        if (string.IsNullOrEmpty(cls)) return false;
+        return cls.IndexOf("Intermediate D3D Window", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    public static bool IsChromiumRootClass(string cls) {
+        if (string.IsNullOrEmpty(cls)) return false;
+        return cls.StartsWith("Chrome_WidgetWin_", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(cls, "CefBrowserWindow", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static IntPtr FindChromiumRenderWidgetHost(IntPtr root) {
+        if (root == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr found = IntPtr.Zero;
+        EnumChildWindows(root, (child, lParam) => {
+            string cls = GetClass(child);
+            if (cls.IndexOf("RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase) >= 0) {
+                found = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    public static IntPtr FindIntermediateD3DChild(IntPtr root) {
+        if (root == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr found = IntPtr.Zero;
+        EnumChildWindows(root, (child, lParam) => {
+            string cls = GetClass(child);
+            if (IsNonInputRenderChildClass(cls)) {
+                found = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    public static bool IsChromiumWindow(IntPtr root) {
+        if (root == IntPtr.Zero) return false;
+        if (IsChromiumRootClass(GetClass(root))) return true;
+        return FindChromiumRenderWidgetHost(root) != IntPtr.Zero || FindIntermediateD3DChild(root) != IntPtr.Zero;
+    }
+
+    public static IntPtr GetNearestVisibleWindowAbove(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr cur = GetWindow(hWnd, 3); // GW_HWNDPREV
+        int guard = 0;
+        while (cur != IntPtr.Zero && guard++ < 500) {
+            if (cur != hWnd && IsWindowVisible(cur) && !IsIconic(cur) && !IsCloaked(cur)) {
+                string cls = GetClass(cur);
+                if (!string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(cls, "SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(cls, "Progman", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(cls, "WorkerW", StringComparison.OrdinalIgnoreCase)) {
+                    string t = GetTitle(cur);
+                    if (!string.IsNullOrWhiteSpace(t) && !IsOverlayTitle(t)) {
+                        int exStyle = GetWindowLongW(cur, -20);
+                        if ((exStyle & 0x00000008) == 0 && (exStyle & 0x00000080) == 0) {
+                            RECT r;
+                            if (GetWindowRect(cur, out r) && (r.Right - r.Left) >= 60 && (r.Bottom - r.Top) >= 40) {
+                                return cur;
+                            }
+                        }
+                    }
+                }
+            }
+            cur = GetWindow(cur, 3);
+        }
+        return IntPtr.Zero;
+    }
+
+    public static bool IsWindowFullyOccluded(IntPtr target) {
+        if (target == IntPtr.Zero || !IsWindow(target) || !IsWindowVisible(target) || IsIconic(target)) return false;
+        RECT tr;
+        if (!GetWindowRect(target, out tr)) return false;
+        int tw = tr.Right - tr.Left;
+        int th = tr.Bottom - tr.Top;
+        if (tw <= 16 || th <= 16) return false;
+
+        List<RECT> occluders = new List<RECT>();
+        EnumWindows((h, l) => {
+            if (h == target) return false; // reached target in Z-order
+            if (!IsWindowVisible(h) || IsIconic(h) || IsCloaked(h)) return true;
+            int ex = GetWindowLongW(h, -20);
+            if ((ex & 0x00000020) != 0) return true; // WS_EX_TRANSPARENT
+            if ((ex & 0x00080000) != 0) {
+                uint ck; byte al; uint fl;
+                if (GetLayeredWindowAttributes(h, out ck, out al, out fl) && (fl & 0x02) != 0 && al < 255) {
+                    return true;
+                }
+            }
+            string cls = GetClass(h);
+            if (string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cls, "SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cls, "Progman", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cls, "WorkerW", StringComparison.OrdinalIgnoreCase)) {
+                return true;
+            }
+            string t = GetTitle(h);
+            if (IsOverlayTitle(t)) return true;
+            RECT r;
+            if (GetWindowRect(h, out r) && (r.Right - r.Left) >= 40 && (r.Bottom - r.Top) >= 30) {
+                // Only add if it intersects target
+                if (r.Left < tr.Right && r.Right > tr.Left && r.Top < tr.Bottom && r.Bottom > tr.Top) {
+                    occluders.Add(r);
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        if (occluders.Count == 0) return false;
+        int insetX = Math.Min(12, Math.Max(4, tw / 20));
+        int insetY = Math.Min(12, Math.Max(4, th / 20));
+        for (int gx = 0; gx < 5; gx++) {
+            int px = tr.Left + insetX + ((tw - 2 * insetX) * gx) / 4;
+            for (int gy = 0; gy < 5; gy++) {
+                int py = tr.Top + insetY + ((th - 2 * insetY) * gy) / 4;
+                bool covered = false;
+                for (int k = 0; k < occluders.Count; k++) {
+                    RECT o = occluders[k];
+                    if (px >= o.Left && px < o.Right && py >= o.Top && py < o.Bottom) {
+                        covered = true;
+                        break;
+                    }
+                }
+                if (!covered) return false;
+            }
+        }
+        return true;
+    }
+
+    public static bool NeedsChromiumGhostWake(IntPtr rootHwnd) {
+        if (rootHwnd == IntPtr.Zero || !IsWindow(rootHwnd) || !IsChromiumWindow(rootHwnd)) return false;
+        IntPtr rwh = FindChromiumRenderWidgetHost(rootHwnd);
+        if (rwh != IntPtr.Zero && !IsWindowVisible(rwh)) return true;
+        return IsWindowFullyOccluded(rootHwnd);
+    }
+
+    public static GhostWakeState BeginChromiumGhostWake(IntPtr rootHwnd, IntPtr prevFg, IntPtr topNormalBefore, int maxWaitMs) {
+        GhostWakeState st = new GhostWakeState();
+        st.RootHwnd = rootHwnd;
+        st.PrevFg = prevFg;
+        st.TopNormalBefore = topNormalBefore;
+        if (rootHwnd == IntPtr.Zero || !IsWindow(rootHwnd)) return st;
+
+        st.OrigExStyle = GetWindowLongW(rootHwnd, -20);
+        st.HadLayered = (st.OrigExStyle & 0x00080000) != 0;
+        if (st.HadLayered) {
+            uint ck = 0; byte al = 255; uint fl = 0;
+            if (GetLayeredWindowAttributes(rootHwnd, out ck, out al, out fl)) {
+                st.OrigCrKey = ck;
+                st.OrigAlpha = al;
+                st.OrigLwaFlags = fl;
+            }
+        }
+        st.OrigAbove = GetNearestVisibleWindowAbove(rootHwnd);
+        st.D3dHwnd = FindIntermediateD3DChild(rootHwnd);
+        st.D3dWasVisible = (st.D3dHwnd != IntPtr.Zero) && IsWindowVisible(st.D3dHwnd);
+
+        bool hadRwhBefore = FindChromiumRenderWidgetHost(rootHwnd) != IntPtr.Zero;
+        RECT wr;
+        bool hasRect = GetWindowRect(rootHwnd, out wr);
+
+        st.Active = true;
+        // 1. Hide Intermediate D3D Window (DirectComposition GPU surface) & apply WS_EX_LAYERED(alpha=1) | WS_EX_TRANSPARENT
+        //    BEFORE changing Z-order so 0 pixels flicker over user's foreground window and user mouse passes through!
+        if (st.D3dWasVisible) {
+            ShowWindowAsync(st.D3dHwnd, 0); // SW_HIDE
+        }
+        int ghostEx = st.OrigExStyle | 0x00080000 | 0x00000020; // WS_EX_LAYERED | WS_EX_TRANSPARENT
+        SetWindowLongW(rootHwnd, -20, ghostEx);
+        SetLayeredWindowAttributes(rootHwnd, 0, 1, 0x00000002); // LWA_ALPHA = 1/255 (invisible yet >0 for occlusion tracker)
+
+        // 2. Lift above occluders WITHOUT activating (SWP_NOACTIVATE | SWP_NOOWNERZORDER) + 1px nudge to trigger EVENT_OBJECT_LOCATIONCHANGE
+        if (hasRect) {
+            SetWindowPos(rootHwnd, new IntPtr(-1), wr.Left + 1, wr.Top, 0, 0, 0x0211);
+            SetWindowPos(rootHwnd, new IntPtr(-1), wr.Left, wr.Top, 0, 0, 0x0211);
+        } else {
+            SetWindowPos(rootHwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0213);
+        }
+        if ((GetWindowLongW(rootHwnd, -20) & 0x00000008) == 0) {
+            // Retry via NOTOPMOST -> TOPMOST (needed on some Chromium WS_EX_NOREDIRECTIONBITMAP windows), then HWND_TOP fallback
+            SetWindowPos(rootHwnd, new IntPtr(-2), 0, 0, 0, 0, 0x0213);
+            if (hasRect) {
+                SetWindowPos(rootHwnd, new IntPtr(-1), wr.Left + 1, wr.Top, 0, 0, 0x0211);
+                SetWindowPos(rootHwnd, new IntPtr(-1), wr.Left, wr.Top, 0, 0, 0x0211);
+            } else {
+                SetWindowPos(rootHwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0213);
+            }
+        }
+        if ((GetWindowLongW(rootHwnd, -20) & 0x00000008) == 0) {
+            // Fallback: lift to HWND_TOP (0) without activation if OS ignored HWND_TOPMOST
+            if (hasRect) {
+                SetWindowPos(rootHwnd, IntPtr.Zero, wr.Left + 1, wr.Top, 0, 0, 0x0211);
+                SetWindowPos(rootHwnd, IntPtr.Zero, wr.Left, wr.Top, 0, 0, 0x0211);
+            } else {
+                SetWindowPos(rootHwnd, IntPtr.Zero, 0, 0, 0, 0, 0x0213);
+            }
+        }
+
+        // 3. Poll until Chrome_RenderWidgetHostHWND becomes visible (typically ~40ms)
+        int budget = Math.Max(120, Math.Min(1500, hadRwhBefore ? maxWaitMs : Math.Min(maxWaitMs, 260)));
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < budget) {
+            IntPtr curD3d = FindIntermediateD3DChild(rootHwnd);
+            if (curD3d != IntPtr.Zero && IsWindowVisible(curD3d)) {
+                ShowWindowAsync(curD3d, 0);
+            }
+            IntPtr rwh = FindChromiumRenderWidgetHost(rootHwnd);
+            if (rwh != IntPtr.Zero && IsWindowVisible(rwh)) {
+                st.WokeRwh = true;
+                st.WakeMs = (int)sw.ElapsedMilliseconds;
+                break;
+            }
+            Thread.Sleep(18);
+        }
+        if (!st.WokeRwh) {
+            st.WakeMs = (int)sw.ElapsedMilliseconds;
+        }
+        return st;
+    }
+
+    public static void EndChromiumGhostWake(GhostWakeState st) {
+        if (st == null || !st.Active || st.RootHwnd == IntPtr.Zero || !IsWindow(st.RootHwnd)) return;
+        st.Active = false;
+        try {
+            // 1. Drop TOPMOST and place strictly behind original visible window above while STILL invisible!
+            if ((st.OrigExStyle & 0x00000008) == 0) {
+                SetWindowPos(st.RootHwnd, new IntPtr(-2), 0, 0, 0, 0, 0x0213);
+            }
+            IntPtr anchor = (st.OrigAbove != IntPtr.Zero && st.OrigAbove != st.RootHwnd && IsWindow(st.OrigAbove))
+                ? st.OrigAbove
+                : ((st.PrevFg != IntPtr.Zero && st.PrevFg != st.RootHwnd && IsWindow(st.PrevFg) &&
+                    !string.Equals(GetClass(st.PrevFg), "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase))
+                    ? st.PrevFg
+                    : st.TopNormalBefore);
+            if (anchor != IntPtr.Zero && anchor != st.RootHwnd && IsWindow(anchor)) {
+                SetWindowPos(st.RootHwnd, anchor, 0, 0, 0, 0, 0x0213);
+            }
+            // 2. Restore Intermediate D3D Window & original GWL_EXSTYLE
+            if (st.D3dWasVisible && st.D3dHwnd != IntPtr.Zero && IsWindow(st.D3dHwnd)) {
+                ShowWindowAsync(st.D3dHwnd, 8); // SW_SHOWNA
+            }
+            SetWindowLongW(st.RootHwnd, -20, st.OrigExStyle);
+            if (st.HadLayered && st.OrigLwaFlags != 0) {
+                SetLayeredWindowAttributes(st.RootHwnd, st.OrigCrKey, st.OrigAlpha, st.OrigLwaFlags);
+            }
+            RestoreForegroundAndZOrder(st.RootHwnd, st.PrevFg, st.OrigAbove, st.TopNormalBefore);
+        } catch {}
     }
 
     public static string GetProcName(IntPtr hWnd) {
@@ -1894,7 +2185,7 @@ public static class GhostPawWin32BgV4 {
     public static void RestoreForegroundAndZOrder(IntPtr targetRoot, IntPtr prevFg, IntPtr prevAbove, IntPtr topNormalBefore) {
         if (targetRoot == IntPtr.Zero) return;
         IntPtr curFg = GetForegroundWindow();
-        IntPtr curAbove = GetWindow(targetRoot, 3); // GW_HWNDPREV = 3
+        IntPtr curAbove = GetNearestVisibleWindowAbove(targetRoot);
         bool fgUnchanged = (prevFg == IntPtr.Zero || prevFg == targetRoot || curFg == prevFg);
         bool zOrderUnchanged = (prevAbove == IntPtr.Zero || prevAbove == targetRoot || curAbove == prevAbove);
         if (fgUnchanged && zOrderUnchanged && curFg != targetRoot) {
@@ -1912,10 +2203,10 @@ public static class GhostPawWin32BgV4 {
             ? prevAbove
             : (validTopNormal != IntPtr.Zero ? validTopNormal : validPrevFg);
         if (insertAfter != IntPtr.Zero && insertAfter != targetRoot) {
-            SetWindowPos(targetRoot, insertAfter, 0, 0, 0, 0, 0x0013); // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            SetWindowPos(targetRoot, insertAfter, 0, 0, 0, 0, 0x0213); // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
         }
         if (validTopNormal != IntPtr.Zero && validTopNormal != targetRoot) {
-            SetWindowPos(validTopNormal, IntPtr.Zero, 0, 0, 0, 0, 0x0013); // HWND_TOP = 0
+            SetWindowPos(validTopNormal, IntPtr.Zero, 0, 0, 0, 0, 0x0213); // HWND_TOP = 0
         }
         IntPtr wantFg = validPrevFg != IntPtr.Zero ? validPrevFg : validTopNormal;
         if (wantFg != IntPtr.Zero && wantFg != targetRoot && GetForegroundWindow() != wantFg) {
@@ -1934,10 +2225,10 @@ public static class GhostPawWin32BgV4 {
                 keybd_event(0x12, 0, 2, UIntPtr.Zero);
             }
             if (insertAfter != IntPtr.Zero && insertAfter != targetRoot) {
-                SetWindowPos(targetRoot, insertAfter, 0, 0, 0, 0, 0x0013);
+                SetWindowPos(targetRoot, insertAfter, 0, 0, 0, 0, 0x0213);
             }
             if (validTopNormal != IntPtr.Zero && validTopNormal != targetRoot) {
-                SetWindowPos(validTopNormal, IntPtr.Zero, 0, 0, 0, 0, 0x0013);
+                SetWindowPos(validTopNormal, IntPtr.Zero, 0, 0, 0, 0, 0x0213);
             }
         }
     }
@@ -2155,13 +2446,14 @@ public static class GhostPawWin32BgV4 {
         long bestScore = long.MinValue;
 
         EnumChildWindows(root, (child, lParam) => {
-            if (!IsWindowVisible(child)) return true;
+            if (!IsWindowVisible(child) || !IsWindowEnabled(child)) return true;
+            string cls = GetClass(child);
+            if (IsNonInputRenderChildClass(cls)) return true;
             RECT r;
             if (!GetWindowRect(child, out r)) return true;
             int w = r.Right - r.Left;
             int h = r.Bottom - r.Top;
             if (w <= 0 || h <= 0) return true;
-            string cls = GetClass(child);
             bool containsPt = hasCoord && (screenX >= r.Left - 2 && screenX <= r.Right + 2 && screenY >= r.Top - 2 && screenY <= r.Bottom + 2);
             bool isBridge = cls.IndexOf("DesktopChildSiteBridge", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             cls.IndexOf("InputSiteWindowClass", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -2188,6 +2480,12 @@ public static class GhostPawWin32BgV4 {
                     bestScore = score;
                     bestChild = child;
                 }
+            } else if (!hasCoord && cls.IndexOf("RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase) >= 0) {
+                long score = 400000L;
+                if (score >= bestScore) {
+                    bestScore = score;
+                    bestChild = child;
+                }
             } else if (isEdit && bestChild == IntPtr.Zero) {
                 bestScore = 100000L;
                 bestChild = child;
@@ -2202,8 +2500,9 @@ public static class GhostPawWin32BgV4 {
             for (int depth = 0; depth < 16; depth++) {
                 POINT cpt = new POINT { X = screenX, Y = screenY };
                 ScreenToClient(cur, ref cpt);
-                IntPtr child = ChildWindowFromPointEx(cur, cpt, 0x0003);
+                IntPtr child = ChildWindowFromPointEx(cur, cpt, 0x0007); // CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT
                 if (child == IntPtr.Zero || child == cur) break;
+                if (!IsWindowEnabled(child) || IsNonInputRenderChildClass(GetClass(child))) break;
                 cur = child;
             }
             return cur;
@@ -2235,12 +2534,12 @@ public static class GhostPawWin32BgV4 {
 }
 "@
 
-if (-not ('GhostPawWin32BgV4' -as [type])) {
+if (-not ('GhostPawWin32BgV5' -as [type])) {
   $loadedFromDll = $false
   if (-not [string]::IsNullOrWhiteSpace($DllCachePath) -and (Test-Path -LiteralPath $DllCachePath)) {
     try {
       [void][System.Reflection.Assembly]::LoadFrom($DllCachePath)
-      if ('GhostPawWin32BgV4' -as [type]) { $loadedFromDll = $true }
+      if ('GhostPawWin32BgV5' -as [type]) { $loadedFromDll = $true }
     } catch {}
   }
   if (-not $loadedFromDll) {
@@ -2270,6 +2569,8 @@ if (-not ('GhostPawWin32BgV4' -as [type])) {
   }
 }
 
+[GhostPawWin32BgV5]::TryEnablePerMonitorDpiAwareness()
+
 $hasCoord = ($req.hasExplicitCoord -eq $true)
 $x = if ($null -ne $req.x) { [int]$req.x } else { 500 }
 $y = if ($null -ne $req.y) { [int]$req.y } else { 400 }
@@ -2280,46 +2581,44 @@ $reqRole = if ($null -ne $req.elementRole) { ([string]$req.elementRole).Trim().T
 $reqAutoId = if ($null -ne $req.automationId) { ([string]$req.automationId).Trim() } else { "" }
 
 if ($req.action -eq 'launch_background') {
-  $prevFg = [GhostPawWin32BgV4]::GetForegroundWindow()
-  $topNormalBefore = [GhostPawWin32BgV4]::GetTopNormalWindow([IntPtr]::Zero)
-  $shieldHwnd = if ($prevFg -ne [IntPtr]::Zero -and [GhostPawWin32BgV4]::IsWindowVisible($prevFg) -and -not [GhostPawWin32BgV4]::IsIconic($prevFg) -and [GhostPawWin32BgV4]::GetClass($prevFg) -ne 'Shell_TrayWnd') {
+  $prevFg = [GhostPawWin32BgV5]::GetForegroundWindow()
+  $topNormalBefore = [GhostPawWin32BgV5]::GetTopNormalWindow([IntPtr]::Zero)
+  $shieldHwnd = if ($prevFg -ne [IntPtr]::Zero -and [GhostPawWin32BgV5]::IsWindowVisible($prevFg) -and -not [GhostPawWin32BgV5]::IsIconic($prevFg) -and [GhostPawWin32BgV5]::GetClass($prevFg) -ne 'Shell_TrayWnd') {
     $prevFg
   } else {
     $topNormalBefore
   }
-  $shieldWasTopmost = ($shieldHwnd -ne [IntPtr]::Zero) -and (([GhostPawWin32BgV4]::GetWindowLongW($shieldHwnd, -20) -band 0x00000008) -ne 0)
+  $shieldWasTopmost = ($shieldHwnd -ne [IntPtr]::Zero) -and (([GhostPawWin32BgV5]::GetWindowLongW($shieldHwnd, -20) -band 0x00000008) -ne 0)
 
-  $existingHwnd = [GhostPawWin32BgV4]::FindRootWindow($x, $y, $hasCoord, $appHint, $explicitHwnd)
+  $existingHwnd = [GhostPawWin32BgV5]::FindRootWindow($x, $y, $hasCoord, $appHint, $explicitHwnd)
   if ($existingHwnd -ne [IntPtr]::Zero) {
-    if ([GhostPawWin32BgV4]::IsIconic($existingHwnd)) {
+    if ([GhostPawWin32BgV5]::IsIconic($existingHwnd)) {
       if ($shieldHwnd -ne [IntPtr]::Zero -and -not $shieldWasTopmost) {
-        [void][GhostPawWin32BgV4]::SetWindowPos($shieldHwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0013)
+        [void][GhostPawWin32BgV5]::SetWindowPos($shieldHwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0013)
       }
-      [void][GhostPawWin32BgV4]::ShowWindowAsync($existingHwnd, 4)
+      [void][GhostPawWin32BgV5]::ShowWindowAsync($existingHwnd, 4)
       Start-Sleep -Milliseconds 90
       if ($shieldHwnd -ne [IntPtr]::Zero) {
         if (-not $shieldWasTopmost) {
-          [void][GhostPawWin32BgV4]::SetWindowPos($shieldHwnd, [IntPtr](-2), 0, 0, 0, 0, 0x0013)
+          [void][GhostPawWin32BgV5]::SetWindowPos($shieldHwnd, [IntPtr](-2), 0, 0, 0, 0, 0x0013)
         }
-        [void][GhostPawWin32BgV4]::SetWindowPos($existingHwnd, $shieldHwnd, 0, 0, 0, 0, 0x0013)
-        [void][GhostPawWin32BgV4]::SetWindowPos($shieldHwnd, [IntPtr]::Zero, 0, 0, 0, 0, 0x0013)
-        [GhostPawWin32BgV4]::ForceForeground($shieldHwnd)
+        [void][GhostPawWin32BgV5]::SetWindowPos($existingHwnd, $shieldHwnd, 0, 0, 0, 0, 0x0013)
+        [void][GhostPawWin32BgV5]::SetWindowPos($shieldHwnd, [IntPtr]::Zero, 0, 0, 0, 0, 0x0013)
+        [GhostPawWin32BgV5]::ForceForeground($shieldHwnd)
       }
     }
     Write-Output (ConvertTo-Json -Compress @{
       ok = $true
       method = 'win32-attach-existing-background'
-      windowTitle = [GhostPawWin32BgV4]::GetTitle($existingHwnd)
+      windowTitle = [GhostPawWin32BgV5]::GetTitle($existingHwnd)
       hwnd = $existingHwnd.ToInt64()
+      rootHwnd = $existingHwnd.ToInt64()
     })
     exit 0
   }
 
-  # 1. 在启动新进程前，先将用户当前前台窗口临时提升至 HWND_TOPMOST (-1) 护盾层：
-  #    这样无论新打开的软件（Edge / Chrome / 计算器 / 记事本）自身启动代码如何调用 ShowWindow(SW_SHOWNORMAL) 或 SetForegroundWindow，
-  #    在 DWM 合成器中都 100% 物理处于用户前台窗口的下层，连 1 毫秒的前台闪烁都不会发生！
   if ($shieldHwnd -ne [IntPtr]::Zero -and -not $shieldWasTopmost) {
-    [void][GhostPawWin32BgV4]::SetWindowPos($shieldHwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0013)
+    [void][GhostPawWin32BgV5]::SetWindowPos($shieldHwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0013)
   }
 
   $cleanHint = $appHint.Trim().ToLowerInvariant()
@@ -2331,8 +2630,7 @@ if ($req.action -eq 'launch_background') {
     $appHint.Trim()
   }
 
-  # 2. 通过 ShellExecuteW(..., SW_SHOWNOACTIVATE=4) 直接以非激活正常尺寸在下层拉起目标软件
-  $seRes = [GhostPawWin32BgV4]::ShellExecuteW([IntPtr]::Zero, "open", $exeToStart, $null, $null, 4)
+  $seRes = [GhostPawWin32BgV5]::ShellExecuteW([IntPtr]::Zero, "open", $exeToStart, $null, $null, 4)
   if ($seRes.ToInt64() -le 32) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exeToStart
@@ -2345,27 +2643,26 @@ if ($req.action -eq 'launch_background') {
   for ($tick = 0; $tick -lt 260; $tick++) {
     Start-Sleep -Milliseconds 16
     if ($shieldHwnd -ne [IntPtr]::Zero) {
-      [GhostPawWin32BgV4]::ForceForeground($shieldHwnd)
+      [GhostPawWin32BgV5]::ForceForeground($shieldHwnd)
     }
-    $launchedHwnd = [GhostPawWin32BgV4]::FindRootWindow($x, $y, $false, $appHint, 0)
+    $launchedHwnd = [GhostPawWin32BgV5]::FindRootWindow($x, $y, $false, $appHint, 0)
     if ($launchedHwnd -ne [IntPtr]::Zero -and $launchedHwnd -ne $shieldHwnd) {
-      if ([GhostPawWin32BgV4]::IsIconic($launchedHwnd)) {
-        [void][GhostPawWin32BgV4]::ShowWindowAsync($launchedHwnd, 4)
+      if ([GhostPawWin32BgV5]::IsIconic($launchedHwnd)) {
+        [void][GhostPawWin32BgV5]::ShowWindowAsync($launchedHwnd, 4)
       }
-      $isUwpFrame = ([GhostPawWin32BgV4]::GetClass($launchedHwnd) -eq 'ApplicationFrameWindow')
+      $isUwpFrame = ([GhostPawWin32BgV5]::GetClass($launchedHwnd) -eq 'ApplicationFrameWindow')
       $readyTicks = 0
-      # 3. 持续在 HWND_TOPMOST 护盾下等待新窗口解除 Cloak 并完成 CoreWindow/渲染层挂载，再稳定守护 650ms
       for ($guard = 0; $guard -lt 110; $guard++) {
         Start-Sleep -Milliseconds 18
-        if ([GhostPawWin32BgV4]::IsIconic($launchedHwnd)) {
-          [void][GhostPawWin32BgV4]::ShowWindowAsync($launchedHwnd, 4)
+        if ([GhostPawWin32BgV5]::IsIconic($launchedHwnd)) {
+          [void][GhostPawWin32BgV5]::ShowWindowAsync($launchedHwnd, 4)
         }
         if ($shieldHwnd -ne [IntPtr]::Zero) {
-          [GhostPawWin32BgV4]::ForceForeground($shieldHwnd)
+          [GhostPawWin32BgV5]::ForceForeground($shieldHwnd)
         }
-        $uncloaked = (-not [GhostPawWin32BgV4]::IsCloaked($launchedHwnd))
-        $coreReady = (-not $isUwpFrame) -or ([GhostPawWin32BgV4]::FindCoreWindowChild($launchedHwnd) -ne [IntPtr]::Zero)
-        if ($uncloaked -and $coreReady -and -not [GhostPawWin32BgV4]::IsIconic($launchedHwnd)) {
+        $uncloaked = (-not [GhostPawWin32BgV5]::IsCloaked($launchedHwnd))
+        $coreReady = (-not $isUwpFrame) -or ([GhostPawWin32BgV5]::FindCoreWindowChild($launchedHwnd) -ne [IntPtr]::Zero)
+        if ($uncloaked -and $coreReady -and -not [GhostPawWin32BgV5]::IsIconic($launchedHwnd)) {
           $readyTicks++
           if ($readyTicks -ge 36) { break }
         }
@@ -2374,62 +2671,91 @@ if ($req.action -eq 'launch_background') {
     }
   }
 
-  # 4. 新窗口已在下层完全稳定就绪，将用户前台窗口从 HWND_TOPMOST (-1) 平滑还原为普通顶层 (#1)，并将新窗口固定在其正下方 (#2)
   if ($shieldHwnd -ne [IntPtr]::Zero) {
     if (-not $shieldWasTopmost) {
-      [void][GhostPawWin32BgV4]::SetWindowPos($shieldHwnd, [IntPtr](-2), 0, 0, 0, 0, 0x0013)
+      [void][GhostPawWin32BgV5]::SetWindowPos($shieldHwnd, [IntPtr](-2), 0, 0, 0, 0, 0x0013)
     }
     if ($launchedHwnd -ne [IntPtr]::Zero -and $launchedHwnd -ne $shieldHwnd) {
-      [void][GhostPawWin32BgV4]::SetWindowPos($launchedHwnd, $shieldHwnd, 0, 0, 0, 0, 0x0013)
+      [void][GhostPawWin32BgV5]::SetWindowPos($launchedHwnd, $shieldHwnd, 0, 0, 0, 0, 0x0013)
     }
-    [void][GhostPawWin32BgV4]::SetWindowPos($shieldHwnd, [IntPtr]::Zero, 0, 0, 0, 0, 0x0013)
-    [GhostPawWin32BgV4]::ForceForeground($shieldHwnd)
+    [void][GhostPawWin32BgV5]::SetWindowPos($shieldHwnd, [IntPtr]::Zero, 0, 0, 0, 0, 0x0013)
+    [GhostPawWin32BgV5]::ForceForeground($shieldHwnd)
   }
 
   Write-Output (ConvertTo-Json -Compress @{
     ok = ($launchedHwnd -ne [IntPtr]::Zero)
     method = 'win32-launch-background-noactivate'
-    windowTitle = [GhostPawWin32BgV4]::GetTitle($launchedHwnd)
+    windowTitle = [GhostPawWin32BgV5]::GetTitle($launchedHwnd)
     hwnd = $launchedHwnd.ToInt64()
+    rootHwnd = $launchedHwnd.ToInt64()
   })
   exit 0
 }
 
-$prevFgBeforeAction = [GhostPawWin32BgV4]::GetForegroundWindow()
-$rootHwnd = [GhostPawWin32BgV4]::FindRootWindow($x, $y, $hasCoord, $appHint, $explicitHwnd)
-$topNormalBeforeAction = [GhostPawWin32BgV4]::GetTopNormalWindow($rootHwnd)
-$prevAboveBeforeAction = if ($rootHwnd -ne [IntPtr]::Zero) { [GhostPawWin32BgV4]::GetWindow($rootHwnd, 3) } else { [IntPtr]::Zero }
-$winTitle = [GhostPawWin32BgV4]::GetTitle($rootHwnd)
-$coreHwnd = [GhostPawWin32BgV4]::FindCoreWindowChild($rootHwnd)
-$targetHwnd = [GhostPawWin32BgV4]::ResolveDeepestChild($rootHwnd, $x, $y, $hasCoord)
-if ($targetHwnd -eq [IntPtr]::Zero) { $targetHwnd = $rootHwnd }
-$targetClass = [GhostPawWin32BgV4]::GetClass($targetHwnd)
-$isEditHwnd = [GhostPawWin32BgV4]::IsEditClass($targetClass)
+$prevFgBeforeAction = [GhostPawWin32BgV5]::GetForegroundWindow()
+$rootHwnd = [GhostPawWin32BgV5]::FindRootWindow($x, $y, $hasCoord, $appHint, $explicitHwnd)
+$topNormalBeforeAction = [GhostPawWin32BgV5]::GetTopNormalWindow($rootHwnd)
+$prevAboveBeforeAction = if ($rootHwnd -ne [IntPtr]::Zero) { [GhostPawWin32BgV5]::GetNearestVisibleWindowAbove($rootHwnd) } else { [IntPtr]::Zero }
+$winTitle = [GhostPawWin32BgV5]::GetTitle($rootHwnd)
+$coreHwnd = [GhostPawWin32BgV5]::FindCoreWindowChild($rootHwnd)
+
+if ($req.action -eq 'hold_chromium_wake') {
+  if ($rootHwnd -eq [IntPtr]::Zero -or -not [GhostPawWin32BgV5]::NeedsChromiumGhostWake($rootHwnd)) {
+    Write-Output "GHOST_WAKE_SKIP"
+    [Console]::Out.Flush()
+    exit 0
+  }
+  $holdMs = if ($null -ne $req.holdTimeoutMs) { [Math]::Max(1000, [Math]::Min(25000, [int]$req.holdTimeoutMs)) } else { 10000 }
+  $wakeState = [GhostPawWin32BgV5]::BeginChromiumGhostWake($rootHwnd, $prevFgBeforeAction, $topNormalBeforeAction, 500)
+  try {
+    Write-Output ("GHOST_WAKE_READY:" + $wakeState.WakeMs)
+    [Console]::Out.Flush()
+    $readTask = [Console]::In.ReadLineAsync()
+    $swHold = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not $readTask.IsCompleted -and $swHold.ElapsedMilliseconds -lt $holdMs) {
+      $curD3d = [GhostPawWin32BgV5]::FindIntermediateD3DChild($rootHwnd)
+      if ($curD3d -ne [IntPtr]::Zero -and [GhostPawWin32BgV5]::IsWindowVisible($curD3d)) {
+        [void][GhostPawWin32BgV5]::ShowWindowAsync($curD3d, 0)
+      }
+      [void]$readTask.Wait(40)
+    }
+  } finally {
+    [GhostPawWin32BgV5]::EndChromiumGhostWake($wakeState)
+  }
+  Write-Output "GHOST_WAKE_DONE"
+  [Console]::Out.Flush()
+  exit 0
+}
 
 if ($req.action -eq 'restore_no_activate' -or $req.action -eq 'focus_no_activate') {
-  if ($rootHwnd -ne [IntPtr]::Zero -and [GhostPawWin32BgV4]::IsIconic($rootHwnd)) {
-    [void][GhostPawWin32BgV4]::ShowWindowAsync($rootHwnd, 4)
-    [GhostPawWin32BgV4]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction)
+  if ($rootHwnd -ne [IntPtr]::Zero) {
+    $shouldRestore = [GhostPawWin32BgV5]::IsIconic($rootHwnd) -or ($req.action -eq 'restore_no_activate' -and [GhostPawWin32BgV5]::IsZoomed($rootHwnd))
+    if ($shouldRestore) {
+      [void][GhostPawWin32BgV5]::ShowWindowAsync($rootHwnd, 4) # SW_SHOWNOACTIVATE
+      Start-Sleep -Milliseconds 60
+      [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
+    }
   }
   Write-Output (ConvertTo-Json -Compress @{
     ok = ($rootHwnd -ne [IntPtr]::Zero)
     method = 'win32-passive-ready-no-zorder-change'
     windowTitle = $winTitle
     hwnd = $rootHwnd.ToInt64()
+    rootHwnd = $rootHwnd.ToInt64()
   })
   exit 0
 }
 
 if ($req.action -eq 'move_window_background') {
   if ($rootHwnd -ne [IntPtr]::Zero) {
-    # 0x0015 = SWP_NOSIZE (0x0001) | SWP_NOZORDER (0x0004) | SWP_NOACTIVATE (0x0010)
-    [void][GhostPawWin32BgV4]::SetWindowPos($rootHwnd, [IntPtr]::Zero, $x, $y, 0, 0, 0x0015)
+    [void][GhostPawWin32BgV5]::SetWindowPos($rootHwnd, [IntPtr]::Zero, $x, $y, 0, 0, 0x0015)
   }
   Write-Output (ConvertTo-Json -Compress @{
     ok = ($rootHwnd -ne [IntPtr]::Zero)
     method = 'win32-move-window-noactivate'
     windowTitle = $winTitle
     hwnd = $rootHwnd.ToInt64()
+    rootHwnd = $rootHwnd.ToInt64()
   })
   exit 0
 }
@@ -2438,332 +2764,432 @@ if ($req.action -eq 'resize_window_background') {
   $w = if ($null -ne $req.width) { [int]$req.width } else { 800 }
   $h = if ($null -ne $req.height) { [int]$req.height } else { 600 }
   if ($rootHwnd -ne [IntPtr]::Zero) {
-    # 0x0016 = SWP_NOMOVE (0x0002) | SWP_NOZORDER (0x0004) | SWP_NOACTIVATE (0x0010)
-    [void][GhostPawWin32BgV4]::SetWindowPos($rootHwnd, [IntPtr]::Zero, 0, 0, $w, $h, 0x0016)
+    [void][GhostPawWin32BgV5]::SetWindowPos($rootHwnd, [IntPtr]::Zero, 0, 0, $w, $h, 0x0016)
   }
   Write-Output (ConvertTo-Json -Compress @{
     ok = ($rootHwnd -ne [IntPtr]::Zero)
     method = 'win32-resize-window-noactivate'
     windowTitle = $winTitle
     hwnd = $rootHwnd.ToInt64()
+    rootHwnd = $rootHwnd.ToInt64()
   })
   exit 0
 }
 
-$cpt = New-Object GhostPawWin32BgV4+POINT
-$cpt.X = $x
-$cpt.Y = $y
-[void][GhostPawWin32BgV4]::ScreenToClient($targetHwnd, [ref]$cpt)
-$lParam = [GhostPawWin32BgV4]::PackLParam($cpt.X, $cpt.Y)
+if ($rootHwnd -eq [IntPtr]::Zero) {
+  Write-Output (ConvertTo-Json -Compress @{
+    ok = $false
+    method = 'win32-target-window-not-found'
+    error = "No matching Win32 window found for hwnd=$explicitHwnd app='$appHint' coord=($x,$y)"
+    hwnd = 0
+    rootHwnd = 0
+  })
+  exit 0
+}
 
+$rawKeyPrecheck = if ($req.action -in @('key', 'hotkey') -and $null -ne $req.key) { ([string]$req.key).Trim().ToLower() } else { "" }
+if ($rawKeyPrecheck -in @('alt+tab', 'alt+shift+tab', 'win+tab', 'meta+tab', 'super+tab')) {
+  Write-Output (ConvertTo-Json -Compress @{
+    ok = $false
+    method = 'win32-bg-os-hotkey-unsupported'
+    windowTitle = $winTitle
+    hwnd = $rootHwnd.ToInt64()
+    rootHwnd = $rootHwnd.ToInt64()
+    error = "System-global shell hotkey [$rawKeyPrecheck] cannot switch OS foreground via background HWND passthrough; pass physicalMouse=true only if explicit foreground switch is authorized."
+  })
+  exit 0
+}
+
+$isChromiumRoot = [GhostPawWin32BgV5]::IsChromiumWindow($rootHwnd)
+$ghostWakeState = $null
+$didGhostWake = $false
+$wakeMsVal = 0
+$actionOk = $true
+$actionErr = ""
 $uiaDone = $false
 $uiaMethod = ""
 $elName = $reqName
 $elRole = $reqRole
 $elAutoId = $reqAutoId
+$targetHwnd = $rootHwnd
+$targetClass = [GhostPawWin32BgV5]::GetClass($rootHwnd)
+$cpt = New-Object GhostPawWin32BgV5+POINT
+$cpt.X = $x
+$cpt.Y = $y
 
-# 快速通道 1：对 Windows 11 UWP 计算器 (存在 CoreWindow 子句柄) 且已知按钮 AutomationId 或明确按钮名时，直接向 CoreWindow 投递零激活按键消息
-if (-not $uiaDone -and $coreHwnd -ne [IntPtr]::Zero -and $req.action -in @('click', 'left_click', 'clear')) {
-  $fastCalcKeys = if ($req.action -eq 'clear') {
-    [int[]]@(0xBB, 0x30, 0x6A, 0x30, 0xBB)
-  } else {
-    [GhostPawWin32BgV4]::TryGetCalcKeySequence($reqAutoId, $reqName)
+try {
+  # 若目标为 100% 遮挡进入休眠的 Chromium/Electron 窗口，在投递点击/输入/滚动/按键前执行零闪烁隐形唤醒！
+  if ($isChromiumRoot -and $req.action -in @('click', 'left_click', 'double_click', 'triple_click', 'right_click', 'toggle', 'check', 'uncheck', 'type', 'set_value', 'clear', 'scroll', 'key', 'hotkey')) {
+    if ([GhostPawWin32BgV5]::NeedsChromiumGhostWake($rootHwnd)) {
+      $ghostWakeState = [GhostPawWin32BgV5]::BeginChromiumGhostWake($rootHwnd, $prevFgBeforeAction, $topNormalBeforeAction, 480)
+      $didGhostWake = ($null -ne $ghostWakeState -and $ghostWakeState.Active)
+      if ($didGhostWake) { $wakeMsVal = $ghostWakeState.WakeMs }
+    }
   }
-  if ($null -ne $fastCalcKeys -and $fastCalcKeys.Length -gt 0) {
-    if ([GhostPawWin32BgV4]::SendCalcKeysToCoreWindow($coreHwnd, $fastCalcKeys)) {
+
+  $targetHwnd = [GhostPawWin32BgV5]::ResolveDeepestChild($rootHwnd, $x, $y, $hasCoord)
+  if ($targetHwnd -eq [IntPtr]::Zero) { $targetHwnd = $rootHwnd }
+  $targetClass = [GhostPawWin32BgV5]::GetClass($targetHwnd)
+  $isEditHwnd = [GhostPawWin32BgV5]::IsEditClass($targetClass)
+
+  $cpt.X = $x
+  $cpt.Y = $y
+  [void][GhostPawWin32BgV5]::ScreenToClient($targetHwnd, [ref]$cpt)
+  $lParam = [GhostPawWin32BgV5]::PackLParam($cpt.X, $cpt.Y)
+
+  # 快速通道 1：对 Windows 11 UWP 计算器 (存在 CoreWindow 子句柄) 直接向 CoreWindow 投递零激活按键消息
+  if (-not $uiaDone -and $coreHwnd -ne [IntPtr]::Zero -and $req.action -in @('click', 'left_click', 'clear')) {
+    $fastCalcKeys = if ($req.action -eq 'clear') {
+      [int[]]@(0xBB, 0x30, 0x6A, 0x30, 0xBB)
+    } else {
+      [GhostPawWin32BgV5]::TryGetCalcKeySequence($reqAutoId, $reqName)
+    }
+    if ($null -ne $fastCalcKeys -and $fastCalcKeys.Length -gt 0) {
+      if ([GhostPawWin32BgV5]::SendCalcKeysToCoreWindow($coreHwnd, $fastCalcKeys)) {
+        $uiaDone = $true
+        $uiaMethod = "win32-uwp-corewindow-key-passthrough"
+      }
+    }
+  }
+
+  # 快速通道 2：对 Edit / RichEditD2DPT（如 Windows 11 记事本）优先使用后台无焦点 EM_SETSEL + EM_REPLACESEL 透传写入
+  if (-not $uiaDone -and $isEditHwnd -and ($req.action -eq 'type' -or $req.action -eq 'set_value' -or $req.action -eq 'clear')) {
+    $clearAll = ($req.action -eq 'set_value' -or $req.action -eq 'clear' -or $req.clearFirst -eq $true)
+    $txtToWrite = if ($req.action -eq 'clear') { "" } else { [string]$req.text }
+    if ($req.pressEnter -eq $true -and $req.action -ne 'clear') {
+      $txtToWrite = $txtToWrite + "\`r\`n"
+    }
+    if ([GhostPawWin32BgV5]::ReplaceEditText($targetHwnd, $txtToWrite, $clearAll)) {
       $uiaDone = $true
-      $uiaMethod = "win32-uwp-corewindow-key-passthrough"
+      $uiaMethod = if ($clearAll) { "win32-richedit-em-replacesel-set" } else { "win32-richedit-em-replacesel-append" }
+      $elRole = $targetClass
     }
   }
-}
 
-# 快速通道 2：对 Edit / RichEditD2DPT（如 Windows 11 记事本）优先使用后台无焦点 EM_SETSEL + EM_REPLACESEL 透传写入
-if (-not $uiaDone -and $isEditHwnd -and ($req.action -eq 'type' -or $req.action -eq 'set_value' -or $req.action -eq 'clear')) {
-  $clearAll = ($req.action -eq 'set_value' -or $req.action -eq 'clear' -or $req.clearFirst -eq $true)
-  $txtToWrite = if ($req.action -eq 'clear') { "" } else { [string]$req.text }
-  if ($req.pressEnter -eq $true -and $req.action -ne 'clear') {
-    $txtToWrite = $txtToWrite + "\`r\`n"
-  }
-  if ([GhostPawWin32BgV4]::ReplaceEditText($targetHwnd, $txtToWrite, $clearAll)) {
-    $uiaDone = $true
-    $uiaMethod = if ($clearAll) { "win32-richedit-em-replacesel-set" } else { "win32-richedit-em-replacesel-append" }
-    $elRole = $targetClass
-  }
-}
+  # 第一层：作用域严格锁定在目标窗口句柄 $rootHwnd 内部的 UIA 穿透引擎
+  # 注意：对 Chromium/Electron 窗口，若已有显式坐标且未指定控件名/AutomationId、或刚经过全遮挡唤醒，直接走第二层精准 PostMessageW，避免 UIA FindAll 扫描大 DOM 卡死超时！
+  $rwhCheck = if ($isChromiumRoot) { [GhostPawWin32BgV5]::FindChromiumRenderWidgetHost($rootHwnd) } else { [IntPtr]::Zero }
+  $skipChromiumUia = $isChromiumRoot -and (
+    $didGhostWake -or
+    ($hasCoord -and [string]::IsNullOrWhiteSpace($reqName) -and [string]::IsNullOrWhiteSpace($reqAutoId)) -or
+    ($rwhCheck -ne [IntPtr]::Zero -and -not [GhostPawWin32BgV5]::IsWindowVisible($rwhCheck))
+  )
 
-# 第一层：作用域严格锁定在目标窗口句柄 $rootHwnd 内部的 UIA 穿透引擎（绝不调用 FromPoint，并在调用前后通过 RestoreForegroundAndZOrder 锁死原前台焦点与 Z 序）
-if (-not $uiaDone -and $rootHwnd -ne [IntPtr]::Zero -and $req.action -in @('click', 'left_click', 'toggle', 'check', 'uncheck', 'set_value', 'type', 'clear')) {
-  try {
-    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase -ErrorAction SilentlyContinue
-    $searchRoots = New-Object System.Collections.Generic.List[System.Windows.Automation.AutomationElement]
-    $rEl = [System.Windows.Automation.AutomationElement]::FromHandle($rootHwnd)
-    if ($null -ne $rEl) { $searchRoots.Add($rEl) }
-    if ($coreHwnd -ne [IntPtr]::Zero -and $coreHwnd -ne $rootHwnd) {
-      $cEl = [System.Windows.Automation.AutomationElement]::FromHandle($coreHwnd)
-      if ($null -ne $cEl) { $searchRoots.Add($cEl) }
-    }
+  if (-not $uiaDone -and -not $skipChromiumUia -and $rootHwnd -ne [IntPtr]::Zero -and $req.action -in @('click', 'left_click', 'toggle', 'check', 'uncheck', 'set_value', 'type', 'clear')) {
+    try {
+      Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase -ErrorAction SilentlyContinue
+      $searchRoots = New-Object System.Collections.Generic.List[System.Windows.Automation.AutomationElement]
+      $rEl = [System.Windows.Automation.AutomationElement]::FromHandle($rootHwnd)
+      if ($null -ne $rEl) { $searchRoots.Add($rEl) }
+      if ($coreHwnd -ne [IntPtr]::Zero -and $coreHwnd -ne $rootHwnd) {
+        $cEl = [System.Windows.Automation.AutomationElement]::FromHandle($coreHwnd)
+        if ($null -ne $cEl) { $searchRoots.Add($cEl) }
+      }
 
-    $bestEl = $null
-    $bestElScore = [double]::NegativeInfinity
+      $bestEl = $null
+      $bestElScore = [double]::NegativeInfinity
 
-    foreach ($sRoot in $searchRoots) {
-      $descendants = $sRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Automation]::ControlViewCondition)
-      if ($null -eq $descendants) { continue }
-      for ($idx = 0; $idx -lt $descendants.Count; $idx++) {
-        $cand = $descendants[$idx]
-        try {
-          $rect = $cand.Current.BoundingRectangle
-          if ($rect.IsEmpty -or [double]::IsInfinity($rect.Width) -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
-          $cName = [string]$cand.Current.Name
-          $cAutoId = [string]$cand.Current.AutomationId
-          $cType = ([string]$cand.Current.ControlType.ProgrammaticName) -replace '^ControlType\\.', ''
-          $cTypeLower = $cType.ToLowerInvariant()
+      foreach ($sRoot in $searchRoots) {
+        $descendants = $sRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Automation]::ControlViewCondition)
+        if ($null -eq $descendants) { continue }
+        for ($idx = 0; $idx -lt $descendants.Count; $idx++) {
+          $cand = $descendants[$idx]
+          try {
+            $rect = $cand.Current.BoundingRectangle
+            if ($rect.IsEmpty -or [double]::IsInfinity($rect.Width) -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
+            $cName = [string]$cand.Current.Name
+            $cAutoId = [string]$cand.Current.AutomationId
+            $cType = ([string]$cand.Current.ControlType.ProgrammaticName) -replace '^ControlType\\.', ''
+            $cTypeLower = $cType.ToLowerInvariant()
 
-          $ptInside = $hasCoord -and ($x -ge ($rect.Left - 6) -and $x -le ($rect.Right + 6) -and $y -ge ($rect.Top - 6) -and $y -le ($rect.Bottom + 6))
-          $autoIdExact = (-not [string]::IsNullOrWhiteSpace($reqAutoId) -and [string]::Equals($cAutoId, $reqAutoId, [System.StringComparison]::OrdinalIgnoreCase))
-          $nameExact = (-not [string]::IsNullOrWhiteSpace($reqName) -and [string]::Equals($cName, $reqName, [System.StringComparison]::OrdinalIgnoreCase))
-          $nameSub = (-not [string]::IsNullOrWhiteSpace($reqName) -and -not [string]::IsNullOrWhiteSpace($cName) -and $cName.IndexOf($reqName, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
-          if (-not $ptInside -and -not $autoIdExact -and -not $nameExact -and -not $nameSub) { continue }
+            $ptInside = $hasCoord -and ($x -ge ($rect.Left - 6) -and $x -le ($rect.Right + 6) -and $y -ge ($rect.Top - 6) -and $y -le ($rect.Bottom + 6))
+            $autoIdExact = (-not [string]::IsNullOrWhiteSpace($reqAutoId) -and [string]::Equals($cAutoId, $reqAutoId, [System.StringComparison]::OrdinalIgnoreCase))
+            $nameExact = (-not [string]::IsNullOrWhiteSpace($reqName) -and [string]::Equals($cName, $reqName, [System.StringComparison]::OrdinalIgnoreCase))
+            $nameSub = (-not [string]::IsNullOrWhiteSpace($reqName) -and -not [string]::IsNullOrWhiteSpace($cName) -and $cName.IndexOf($reqName, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+            if (-not $ptInside -and -not $autoIdExact -and -not $nameExact -and -not $nameSub) { continue }
 
-          $hasPat = $false
-          $tmpPat = $null
+            $hasPat = $false
+            $tmpPat = $null
+            if ($req.action -in @('click', 'left_click', 'toggle', 'check', 'uncheck')) {
+              if ($cand.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$tmpPat) -or
+                  $cand.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tmpPat) -or
+                  $cand.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$tmpPat) -or
+                  $cand.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$tmpPat)) {
+                $hasPat = $true
+              }
+            } elseif ($req.action -in @('set_value', 'type', 'clear')) {
+              if ($cand.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$tmpPat)) {
+                $hasPat = $true
+              }
+            }
+            if (-not $hasPat) { continue }
+
+            $area = [Math]::Min(250000.0, ($rect.Width * $rect.Height))
+            $cx = $rect.Left + ($rect.Width / 2.0)
+            $cy = $rect.Top + ($rect.Height / 2.0)
+            $dist = if ($hasCoord) { [Math]::Sqrt([Math]::Pow($x - $cx, 2) + [Math]::Pow($y - $cy, 2)) } else { 0.0 }
+
+            $score = 500000.0 - $area - ($dist * 120.0)
+            if ($autoIdExact) { $score += 1500000.0 }
+            if ($ptInside) { $score += 600000.0 }
+            if ($nameExact) { $score += 800000.0 }
+            elseif ($nameSub) { $score += 350000.0 }
+            if (-not [string]::IsNullOrWhiteSpace($reqRole) -and $cTypeLower.IndexOf($reqRole) -ge 0) {
+              $score += 200000.0
+            }
+
+            if ($score -gt $bestElScore) {
+              $bestElScore = $score
+              $bestEl = $cand
+            }
+          } catch {}
+        }
+      }
+
+      if ($null -ne $bestEl) {
+        $elName = [string]$bestEl.Current.Name
+        $elAutoId = [string]$bestEl.Current.AutomationId
+        $elRole = [string]$bestEl.Current.ControlType.ProgrammaticName
+
+        if ($coreHwnd -ne [IntPtr]::Zero -and $req.action -in @('click', 'left_click')) {
+          $calcKeys = [GhostPawWin32BgV5]::TryGetCalcKeySequence($elAutoId, $elName)
+          if ($null -ne $calcKeys -and $calcKeys.Length -gt 0) {
+            if ([GhostPawWin32BgV5]::SendCalcKeysToCoreWindow($coreHwnd, $calcKeys)) {
+              $uiaDone = $true
+              $uiaMethod = "win32-uwp-corewindow-key-passthrough"
+            }
+          }
+        }
+
+        if (-not $uiaDone) {
           if ($req.action -in @('click', 'left_click', 'toggle', 'check', 'uncheck')) {
-            if ($cand.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$tmpPat) -or
-                $cand.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tmpPat) -or
-                $cand.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$tmpPat) -or
-                $cand.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$tmpPat)) {
-              $hasPat = $true
+            $pat = $null
+            if ($req.action -in @('toggle', 'check', 'uncheck') -and $bestEl.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) {
+              $pat.Toggle()
+              [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
+              $uiaDone = $true
+              $uiaMethod = "uia-scoped-toggle-passthrough"
+            } elseif ($bestEl.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
+              $pat.Invoke()
+              [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
+              $uiaDone = $true
+              $uiaMethod = "uia-scoped-invoke-passthrough"
+            } elseif ($bestEl.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) {
+              $pat.Toggle()
+              [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
+              $uiaDone = $true
+              $uiaMethod = "uia-scoped-toggle-passthrough"
+            } elseif ($bestEl.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) {
+              $pat.Select()
+              [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
+              $uiaDone = $true
+              $uiaMethod = "uia-scoped-select-passthrough"
+            } elseif ($bestEl.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pat)) {
+              $pat.Expand()
+              [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
+              $uiaDone = $true
+              $uiaMethod = "uia-scoped-expand-passthrough"
             }
           } elseif ($req.action -in @('set_value', 'type', 'clear')) {
-            if ($cand.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$tmpPat)) {
-              $hasPat = $true
+            $valPat = $null
+            if ($bestEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat) -and -not $valPat.Current.IsReadOnly) {
+              $txt = if ($req.action -eq 'clear') { "" } else { [string]$req.text }
+              if ($req.clearFirst -eq $false -and $req.action -eq 'type' -and -not [string]::IsNullOrEmpty($valPat.Current.Value)) {
+                $txt = $valPat.Current.Value + $txt
+              }
+              $valPat.SetValue($txt)
+              [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
+              $uiaDone = $true
+              $uiaMethod = "uia-scoped-value-passthrough"
             }
-          }
-          if (-not $hasPat) { continue }
-
-          $area = [Math]::Min(250000.0, ($rect.Width * $rect.Height))
-          $cx = $rect.Left + ($rect.Width / 2.0)
-          $cy = $rect.Top + ($rect.Height / 2.0)
-          $dist = if ($hasCoord) { [Math]::Sqrt([Math]::Pow($x - $cx, 2) + [Math]::Pow($y - $cy, 2)) } else { 0.0 }
-
-          $score = 500000.0 - $area - ($dist * 120.0)
-          if ($autoIdExact) { $score += 1500000.0 }
-          if ($ptInside) { $score += 600000.0 }
-          if ($nameExact) { $score += 800000.0 }
-          elseif ($nameSub) { $score += 350000.0 }
-          if (-not [string]::IsNullOrWhiteSpace($reqRole) -and $cTypeLower.IndexOf($reqRole) -ge 0) {
-            $score += 200000.0
-          }
-
-          if ($score -gt $bestElScore) {
-            $bestElScore = $score
-            $bestEl = $cand
-          }
-        } catch {}
-      }
-    }
-
-    if ($null -ne $bestEl) {
-      $elName = [string]$bestEl.Current.Name
-      $elAutoId = [string]$bestEl.Current.AutomationId
-      $elRole = [string]$bestEl.Current.ControlType.ProgrammaticName
-
-      # 若通过坐标反查到的控件属于 UWP 计算器按钮，优先走 CoreWindow 零激活按键投递！
-      if ($coreHwnd -ne [IntPtr]::Zero -and $req.action -in @('click', 'left_click')) {
-        $calcKeys = [GhostPawWin32BgV4]::TryGetCalcKeySequence($elAutoId, $elName)
-        if ($null -ne $calcKeys -and $calcKeys.Length -gt 0) {
-          if ([GhostPawWin32BgV4]::SendCalcKeysToCoreWindow($coreHwnd, $calcKeys)) {
-            $uiaDone = $true
-            $uiaMethod = "win32-uwp-corewindow-key-passthrough"
           }
         }
       }
+    } catch {}
+  }
 
-      if (-not $uiaDone) {
-        if ($req.action -in @('click', 'left_click', 'toggle', 'check', 'uncheck')) {
-          $pat = $null
-          if ($req.action -in @('toggle', 'check', 'uncheck') -and $bestEl.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) {
-            $pat.Toggle()
-            [GhostPawWin32BgV4]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction)
-            $uiaDone = $true
-            $uiaMethod = "uia-scoped-toggle-passthrough"
-          } elseif ($bestEl.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
-            $pat.Invoke()
-            [GhostPawWin32BgV4]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction)
-            $uiaDone = $true
-            $uiaMethod = "uia-scoped-invoke-passthrough"
-          } elseif ($bestEl.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) {
-            $pat.Toggle()
-            [GhostPawWin32BgV4]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction)
-            $uiaDone = $true
-            $uiaMethod = "uia-scoped-toggle-passthrough"
-          } elseif ($bestEl.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) {
-            $pat.Select()
-            [GhostPawWin32BgV4]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction)
-            $uiaDone = $true
-            $uiaMethod = "uia-scoped-select-passthrough"
-          } elseif ($bestEl.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pat)) {
-            $pat.Expand()
-            [GhostPawWin32BgV4]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction)
-            $uiaDone = $true
-            $uiaMethod = "uia-scoped-expand-passthrough"
-          }
-        } elseif ($req.action -in @('set_value', 'type', 'clear')) {
-          $valPat = $null
-          if ($bestEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat) -and -not $valPat.Current.IsReadOnly) {
-            $txt = if ($req.action -eq 'clear') { "" } else { [string]$req.text }
-            if ($req.clearFirst -eq $false -and $req.action -eq 'type' -and -not [string]::IsNullOrEmpty($valPat.Current.Value)) {
-              $txt = $valPat.Current.Value + $txt
-            }
-            $valPat.SetValue($txt)
-            [GhostPawWin32BgV4]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction)
-            $uiaDone = $true
-            $uiaMethod = "uia-scoped-value-passthrough"
-          }
+  # 第二层：深层可交互子句柄 PostMessageW 坐标/按键消息透传（绝不发送 WM_ACTIVATE / SetForegroundWindow）
+  if (-not $uiaDone) {
+    switch ($req.action) {
+      { $_ -in @('click', 'left_click', 'toggle', 'check', 'uncheck') } {
+        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0200, [IntPtr]::Zero, $lParam)
+        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0201, [IntPtr]1, $lParam)
+        Start-Sleep -Milliseconds 18
+        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
+        $uiaMethod = "win32-hwnd-passthrough-lclick"
+      }
+      'double_click' {
+        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0200, [IntPtr]::Zero, $lParam)
+        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0201, [IntPtr]1, $lParam)
+        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
+        Start-Sleep -Milliseconds 20
+        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0203, [IntPtr]1, $lParam)
+        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
+        $uiaMethod = "win32-hwnd-passthrough-dblclick"
+      }
+      'triple_click' {
+        for ($i = 0; $i -lt 3; $i++) {
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0201, [IntPtr]1, $lParam)
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
+          Start-Sleep -Milliseconds 16
         }
+        $uiaMethod = "win32-hwnd-passthrough-tripleclick"
       }
-    }
-  } catch {}
-}
-
-# 第二层：深层子句柄 PostMessageW 坐标/按键消息透传（绝不发送 WM_ACTIVATE / SetForegroundWindow / SetWindowPos）
-if (-not $uiaDone) {
-  switch ($req.action) {
-    { $_ -in @('click', 'left_click', 'toggle', 'check', 'uncheck') } {
-      [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0200, [IntPtr]::Zero, $lParam)
-      [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0201, [IntPtr]1, $lParam)
-      Start-Sleep -Milliseconds 14
-      [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
-      $uiaMethod = "win32-hwnd-passthrough-lclick"
-    }
-    'double_click' {
-      [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0200, [IntPtr]::Zero, $lParam)
-      [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0201, [IntPtr]1, $lParam)
-      [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
-      Start-Sleep -Milliseconds 20
-      [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0203, [IntPtr]1, $lParam)
-      [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
-      $uiaMethod = "win32-hwnd-passthrough-dblclick"
-    }
-    'triple_click' {
-      for ($i = 0; $i -lt 3; $i++) {
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0201, [IntPtr]1, $lParam)
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
-        Start-Sleep -Milliseconds 16
+      'right_click' {
+        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0200, [IntPtr]::Zero, $lParam)
+        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0204, [IntPtr]2, $lParam)
+        Start-Sleep -Milliseconds 18
+        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0205, [IntPtr]::Zero, $lParam)
+        $uiaMethod = "win32-hwnd-passthrough-rclick"
       }
-      $uiaMethod = "win32-hwnd-passthrough-tripleclick"
-    }
-    'right_click' {
-      [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0200, [IntPtr]::Zero, $lParam)
-      [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0204, [IntPtr]2, $lParam)
-      Start-Sleep -Milliseconds 14
-      [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0205, [IntPtr]::Zero, $lParam)
-      $uiaMethod = "win32-hwnd-passthrough-rclick"
-    }
-    { $_ -in @('type', 'set_value', 'clear') } {
-      if ($hasCoord) {
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0201, [IntPtr]1, $lParam)
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
-        Start-Sleep -Milliseconds 16
+      { $_ -in @('type', 'set_value', 'clear') } {
+        if ($hasCoord) {
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0200, [IntPtr]::Zero, $lParam)
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0201, [IntPtr]1, $lParam)
+          Start-Sleep -Milliseconds 14
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
+          Start-Sleep -Milliseconds 16
+        }
+        if ($req.clearFirst -eq $true -or $req.action -eq 'set_value' -or $req.action -eq 'clear') {
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x00B1, [IntPtr]::Zero, [IntPtr](-1))
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0303, [IntPtr]::Zero, [IntPtr]::Zero)
+        }
+        $txt = if ($req.action -eq 'clear') { "" } else { [string]$req.text }
+        foreach ($ch in $txt.ToCharArray()) {
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0102, [IntPtr][int][char]$ch, [IntPtr]::Zero)
+        }
+        if ($req.pressEnter -eq $true -and $req.action -ne 'clear') {
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0101, [IntPtr]0x0D, [IntPtr]::Zero)
+        }
+        $uiaMethod = "win32-hwnd-passthrough-wmchar"
       }
-      if ($req.clearFirst -eq $true -or $req.action -eq 'set_value' -or $req.action -eq 'clear') {
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x00B1, [IntPtr]::Zero, [IntPtr](-1))
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0303, [IntPtr]::Zero, [IntPtr]::Zero)
+      'scroll' {
+        $amt = if ($null -ne $req.amount) { [int]$req.amount } else { 3 }
+        $dir = if ($null -ne $req.direction) { [string]$req.direction } else { "down" }
+        $delta = if ($dir -eq 'up' -or $dir -eq 'left') { 120 * $amt } else { -120 * $amt }
+        $wParam = [IntPtr](($delta -shl 16) -band 0xFFFF0000)
+        $screenLParam = [GhostPawWin32BgV5]::PackLParam($x, $y)
+        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x020A, $wParam, $screenLParam)
+        $uiaMethod = "win32-hwnd-passthrough-wheel"
       }
-      $txt = if ($req.action -eq 'clear') { "" } else { [string]$req.text }
-      foreach ($ch in $txt.ToCharArray()) {
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0102, [IntPtr][int][char]$ch, [IntPtr]::Zero)
-      }
-      if ($req.pressEnter -eq $true -and $req.action -ne 'clear') {
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0101, [IntPtr]0x0D, [IntPtr]::Zero)
-      }
-      $uiaMethod = "win32-hwnd-passthrough-wmchar"
-    }
-    'scroll' {
-      $amt = if ($null -ne $req.amount) { [int]$req.amount } else { 3 }
-      $dir = if ($null -ne $req.direction) { [string]$req.direction } else { "down" }
-      $delta = if ($dir -eq 'up' -or $dir -eq 'left') { 120 * $amt } else { -120 * $amt }
-      $wParam = [IntPtr](($delta -shl 16) -band 0xFFFF0000)
-      $screenLParam = [GhostPawWin32BgV4]::PackLParam($x, $y)
-      [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x020A, $wParam, $screenLParam)
-      $uiaMethod = "win32-hwnd-passthrough-wheel"
-    }
-    { $_ -in @('key', 'hotkey') } {
-      $rawCombo = ([string]$req.key).Trim().ToLower()
-      if ($coreHwnd -ne [IntPtr]::Zero) {
-        $calcKeySeq = [GhostPawWin32BgV4]::TryGetCalcKeySequence("", $rawCombo)
-        if ($null -ne $calcKeySeq -and $calcKeySeq.Length -gt 0) {
-          [void][GhostPawWin32BgV4]::SendCalcKeysToCoreWindow($coreHwnd, $calcKeySeq)
-          $uiaMethod = "win32-uwp-corewindow-key-passthrough"
+      { $_ -in @('key', 'hotkey') } {
+        $rawCombo = ([string]$req.key).Trim().ToLower()
+        if ($rawCombo -in @('alt+tab', 'alt+shift+tab', 'win+tab', 'meta+tab', 'super+tab')) {
+          $actionOk = $false
+          $uiaMethod = "win32-bg-os-hotkey-unsupported"
+          $actionErr = "System-global shell hotkey [$rawCombo] cannot switch OS foreground via background HWND passthrough; pass physicalMouse=true only if explicit foreground switch is authorized."
           break
         }
-      }
-      if ($rawCombo -eq 'ctrl+a' -or $rawCombo -eq 'cmd+a') {
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x00B1, [IntPtr]::Zero, [IntPtr](-1))
-        $uiaMethod = "win32-hwnd-passthrough-em-setsel-all"
-      } elseif ($rawCombo -eq 'ctrl+c' -or $rawCombo -eq 'cmd+c') {
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0301, [IntPtr]::Zero, [IntPtr]::Zero)
-        $uiaMethod = "win32-hwnd-passthrough-wm-copy"
-      } elseif ($rawCombo -eq 'ctrl+v' -or $rawCombo -eq 'cmd+v') {
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0302, [IntPtr]::Zero, [IntPtr]::Zero)
-        $uiaMethod = "win32-hwnd-passthrough-wm-paste"
-      } elseif ($rawCombo -eq 'ctrl+x' -or $rawCombo -eq 'cmd+x') {
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0300, [IntPtr]::Zero, [IntPtr]::Zero)
-        $uiaMethod = "win32-hwnd-passthrough-wm-cut"
-      } elseif ($rawCombo -eq 'ctrl+z' -or $rawCombo -eq 'cmd+z') {
-        [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0304, [IntPtr]::Zero, [IntPtr]::Zero)
-        $uiaMethod = "win32-hwnd-passthrough-wm-undo"
-      } elseif ($isEditHwnd -and ($rawCombo -eq 'enter' -or $rawCombo -eq 'return')) {
-        [void][GhostPawWin32BgV4]::ReplaceEditText($targetHwnd, "\`r\`n", $false)
-        $uiaMethod = "win32-richedit-em-replacesel-newline"
-      } else {
-        $k = $rawCombo -replace '^.*\\+', ''
-        $vk = switch ($k) {
-          'enter' { 0x0D }
-          'return' { 0x0D }
-          'escape' { 0x1B }
-          'esc' { 0x1B }
-          'tab' { 0x09 }
-          'backspace' { 0x08 }
-          'delete' { 0x2E }
-          'space' { 0x20 }
-          'up' { 0x26 }
-          'down' { 0x28 }
-          'left' { 0x25 }
-          'right' { 0x27 }
-          default {
-            if ($k.Length -eq 1) { [int][char]$k.ToUpper() } else { 0 }
+        if ($coreHwnd -ne [IntPtr]::Zero) {
+          $calcKeySeq = [GhostPawWin32BgV5]::TryGetCalcKeySequence("", $rawCombo)
+          if ($null -ne $calcKeySeq -and $calcKeySeq.Length -gt 0) {
+            [void][GhostPawWin32BgV5]::SendCalcKeysToCoreWindow($coreHwnd, $calcKeySeq)
+            $uiaMethod = "win32-uwp-corewindow-key-passthrough"
+            break
           }
         }
-        if ($vk -gt 0) {
-          $keyTarget = if ($coreHwnd -ne [IntPtr]::Zero) { $coreHwnd } else { $targetHwnd }
-          [void][GhostPawWin32BgV4]::PostMessageW($keyTarget, 0x0100, [IntPtr]$vk, [IntPtr]1)
-          if ($coreHwnd -eq [IntPtr]::Zero) {
-            [void][GhostPawWin32BgV4]::PostMessageW($keyTarget, 0x0101, [IntPtr]$vk, [IntPtr]::Zero)
+        if ($rawCombo -eq 'ctrl+a' -or $rawCombo -eq 'control+a' -or $rawCombo -eq 'cmd+a') {
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x00B1, [IntPtr]::Zero, [IntPtr](-1))
+          $uiaMethod = "win32-hwnd-passthrough-em-setsel-all"
+        } elseif ($rawCombo -eq 'ctrl+c' -or $rawCombo -eq 'control+c' -or $rawCombo -eq 'cmd+c') {
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0301, [IntPtr]::Zero, [IntPtr]::Zero)
+          $uiaMethod = "win32-hwnd-passthrough-wm-copy"
+        } elseif ($rawCombo -eq 'ctrl+v' -or $rawCombo -eq 'control+v' -or $rawCombo -eq 'cmd+v') {
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0302, [IntPtr]::Zero, [IntPtr]::Zero)
+          $uiaMethod = "win32-hwnd-passthrough-wm-paste"
+        } elseif ($rawCombo -eq 'ctrl+x' -or $rawCombo -eq 'control+x' -or $rawCombo -eq 'cmd+x') {
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0300, [IntPtr]::Zero, [IntPtr]::Zero)
+          $uiaMethod = "win32-hwnd-passthrough-wm-cut"
+        } elseif ($rawCombo -eq 'ctrl+z' -or $rawCombo -eq 'control+z' -or $rawCombo -eq 'cmd+z') {
+          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0304, [IntPtr]::Zero, [IntPtr]::Zero)
+          $uiaMethod = "win32-hwnd-passthrough-wm-undo"
+        } elseif ($isEditHwnd -and ($rawCombo -eq 'enter' -or $rawCombo -eq 'return')) {
+          [void][GhostPawWin32BgV5]::ReplaceEditText($targetHwnd, "\`r\`n", $false)
+          $uiaMethod = "win32-richedit-em-replacesel-newline"
+        } else {
+          $parts = $rawCombo -split '\\+'
+          $k = $parts[$parts.Length - 1].Trim()
+          $modVks = New-Object System.Collections.Generic.List[int]
+          for ($mi = 0; $mi -lt $parts.Length - 1; $mi++) {
+            $m = $parts[$mi].Trim()
+            if ($m -in @('ctrl', 'control', 'ctl')) { $modVks.Add(0x11) }
+            elseif ($m -in @('alt', 'option')) { $modVks.Add(0x12) }
+            elseif ($m -eq 'shift') { $modVks.Add(0x10) }
           }
+          $vk = switch ($k) {
+            'enter' { 0x0D }
+            'return' { 0x0D }
+            'escape' { 0x1B }
+            'esc' { 0x1B }
+            'tab' { 0x09 }
+            'backspace' { 0x08 }
+            'delete' { 0x2E }
+            'space' { 0x20 }
+            'up' { 0x26 }
+            'down' { 0x28 }
+            'left' { 0x25 }
+            'right' { 0x27 }
+            'home' { 0x24 }
+            'end' { 0x23 }
+            'pageup' { 0x21 }
+            'pagedown' { 0x22 }
+            'f1' { 0x70 } 'f2' { 0x71 } 'f3' { 0x72 } 'f4' { 0x73 }
+            'f5' { 0x74 } 'f6' { 0x75 } 'f7' { 0x76 } 'f8' { 0x77 }
+            'f9' { 0x78 } 'f10' { 0x79 } 'f11' { 0x7A } 'f12' { 0x7B }
+            default {
+              if ($k.Length -eq 1) { [int][char]$k.ToUpper() } else { 0 }
+            }
+          }
+          if ($vk -gt 0) {
+            $keyTarget = if ($coreHwnd -ne [IntPtr]::Zero) { $coreHwnd } else { $targetHwnd }
+            foreach ($mvk in $modVks) {
+              [void][GhostPawWin32BgV5]::PostMessageW($keyTarget, 0x0100, [IntPtr]$mvk, [IntPtr]1)
+            }
+            [void][GhostPawWin32BgV5]::PostMessageW($keyTarget, 0x0100, [IntPtr]$vk, [IntPtr]1)
+            if ($coreHwnd -eq [IntPtr]::Zero) {
+              [void][GhostPawWin32BgV5]::PostMessageW($keyTarget, 0x0101, [IntPtr]$vk, [IntPtr]::Zero)
+            }
+            for ($mi = $modVks.Count - 1; $mi -ge 0; $mi--) {
+              [void][GhostPawWin32BgV5]::PostMessageW($keyTarget, 0x0101, [IntPtr]$modVks[$mi], [IntPtr]::Zero)
+            }
+          }
+          $uiaMethod = "win32-hwnd-passthrough-key"
         }
-        $uiaMethod = "win32-hwnd-passthrough-key"
       }
     }
+  } elseif (($req.action -eq 'set_value' -or $req.action -eq 'type') -and $req.pressEnter -eq $true -and -not $isEditHwnd) {
+    [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)
+    [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0101, [IntPtr]0x0D, [IntPtr]::Zero)
   }
-} elseif (($req.action -eq 'set_value' -or $req.action -eq 'type') -and $req.pressEnter -eq $true -and -not $isEditHwnd) {
-  [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)
-  [void][GhostPawWin32BgV4]::PostMessageW($targetHwnd, 0x0101, [IntPtr]0x0D, [IntPtr]::Zero)
+
+  # 若经过零闪烁隐形唤醒，留出 48ms 给 Chromium 渲染进程在 visible 状态下消化点击/输入事件后再归位！
+  if ($didGhostWake) {
+    Start-Sleep -Milliseconds 48
+  }
+} finally {
+  if ($null -ne $ghostWakeState -and $ghostWakeState.Active) {
+    [GhostPawWin32BgV5]::EndChromiumGhostWake($ghostWakeState)
+  } else {
+    [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
+  }
 }
 
-[GhostPawWin32BgV4]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction)
-
 Write-Output (ConvertTo-Json -Compress @{
-  ok = ($targetHwnd -ne [IntPtr]::Zero -or $uiaDone)
+  ok = ($actionOk -and ($targetHwnd -ne [IntPtr]::Zero -or $uiaDone))
   method = $uiaMethod
   windowTitle = $winTitle
   elementName = $elName
   elementRole = $elRole
   automationId = $elAutoId
   hwnd = $targetHwnd.ToInt64()
+  rootHwnd = $rootHwnd.ToInt64()
+  targetClass = $targetClass
+  ghostWake = $didGhostWake
+  wakeMs = $wakeMsVal
   clientX = $cpt.X
   clientY = $cpt.Y
+  error = $actionErr
 })
 `
   if (win32BgScriptEnsuredVersion !== WIN32_BG_SCRIPT_VERSION || !existsSync(scriptPath)) {
@@ -3036,6 +3462,136 @@ export async function executeWindowsBackgroundPointActionAsync(
       method: 'powershell-exception',
       detail: errText,
       error: errText,
+    }
+  }
+}
+
+const OCCLUDED_CHROMIUM_WAKE_CACHE_TTL_MS = 120_000
+const occludedChromiumWindowCache = new Map<string, number>()
+
+function getOccludedWindowCacheKey(windowHandle?: number, app?: string): string | undefined {
+  if (typeof windowHandle === 'number' && Number.isFinite(windowHandle) && windowHandle > 0) {
+    return `hwnd:${windowHandle}`
+  }
+  const cleanApp = app?.trim().toLowerCase()
+  return cleanApp ? `app:${cleanApp}` : undefined
+}
+
+function isRecentlyOccludedChromiumWindow(windowHandle?: number, app?: string): boolean {
+  const key = getOccludedWindowCacheKey(windowHandle, app)
+  if (!key) return false
+  const ts = occludedChromiumWindowCache.get(key)
+  if (!ts) return false
+  if (Date.now() - ts > OCCLUDED_CHROMIUM_WAKE_CACHE_TTL_MS) {
+    occludedChromiumWindowCache.delete(key)
+    return false
+  }
+  return true
+}
+
+function markOccludedChromiumWindow(windowHandle?: number, app?: string): void {
+  const key = getOccludedWindowCacheKey(windowHandle, app)
+  if (key) {
+    occludedChromiumWindowCache.set(key, Date.now())
+  }
+}
+
+/**
+ * Windows 下对 100% 遮挡进入休眠的 Chromium/Electron 窗口保持零闪烁隐形唤醒，直到回调 `fn` 结束并强制归位恢复。
+ * 供 `snapshot` / `find` 在全遮挡导致 UIA 超时或返回空树时自动无感恢复使用。
+ */
+export async function withWindowsOccludedChromiumWake<T>(
+  options: {
+    readonly windowHandle?: number
+    readonly app?: string
+    readonly holdTimeoutMs?: number
+  },
+  fn: (woke: boolean) => Promise<T>,
+): Promise<{ readonly woke: boolean; readonly result: T }> {
+  if (process.platform !== 'win32' || (!options.windowHandle && !options.app?.trim())) {
+    return { woke: false, result: await fn(false) }
+  }
+  let child: ReturnType<typeof spawn> | undefined
+  let woke = false
+  try {
+    const holdTimeoutMs = Math.max(2000, Math.min(25000, options.holdTimeoutMs ?? 12000))
+    const { scriptPath, dllPath, payloadB64 } = prepareWindowsBgInvocation({
+      action: 'hold_chromium_wake',
+      windowHandle: options.windowHandle,
+      app: options.app,
+      holdTimeoutMs,
+      hasExplicitCoord: false,
+    })
+    child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, payloadB64, dllPath],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    )
+
+    woke = await new Promise<boolean>(resolveReady => {
+      let settled = false
+      let buf = ''
+      const readyTimer = setTimeout(() => {
+        if (!settled) {
+          settled = true
+          resolveReady(false)
+        }
+      }, 3500)
+      child!.stdout?.on('data', (chunk: Buffer) => {
+        if (settled) return
+        buf += chunk.toString('utf8')
+        if (buf.includes('GHOST_WAKE_READY')) {
+          settled = true
+          clearTimeout(readyTimer)
+          resolveReady(true)
+        } else if (buf.includes('GHOST_WAKE_SKIP')) {
+          settled = true
+          clearTimeout(readyTimer)
+          resolveReady(false)
+        }
+      })
+      child!.on('error', () => {
+        if (!settled) {
+          settled = true
+          clearTimeout(readyTimer)
+          resolveReady(false)
+        }
+      })
+      child!.on('close', () => {
+        if (!settled) {
+          settled = true
+          clearTimeout(readyTimer)
+          resolveReady(false)
+        }
+      })
+    })
+
+    if (woke) {
+      markOccludedChromiumWindow(options.windowHandle, options.app)
+    }
+    const result = await fn(woke)
+    return { woke, result }
+  } finally {
+    if (child && !child.killed) {
+      try {
+        child.stdin?.write('release\n')
+        child.stdin?.end()
+      } catch {}
+      await new Promise<void>(resolveExit => {
+        const killTimer = setTimeout(() => {
+          try {
+            child?.kill('SIGKILL')
+          } catch {}
+          resolveExit()
+        }, 1200)
+        child!.once('close', () => {
+          clearTimeout(killTimer)
+          resolveExit()
+        })
+      })
     }
   }
 }
@@ -4484,7 +5040,7 @@ export async function executeAgentDesktopAction(
         deliveryMode,
         starCursorActive: Boolean(chatBubbleText && typeof resolvedX === 'number'),
         chatBubbleText,
-        summary: `✅ [agent_desktop:${action}] (${process.platform === 'darwin' ? 'macOS' : 'Windows'} 后台遮挡透传 ${qualifiedRef || `@(${resolvedX ?? 'N/A'},${resolvedY ?? 'N/A'})`} + ✨琉璃小鼠标气泡) 执行成功 [${bgRes.method}: ${bgRes.detail}]`,
+        summary: `✅ [agent_desktop:${action}] (${process.platform === 'darwin' ? 'macOS' : 'Windows'} 后台遮挡透传 ${qualifiedRef || `@(${resolvedX ?? 'N/A'},${resolvedY ?? 'N/A'})`} + ✨琉璃小鼠标气泡) 执行成功 [${bgRes.method}: ${bgRes.detail}${bgRes.ghostWake ? ` · 零闪烁唤醒全遮挡Chromium(${bgRes.wakeMs ?? 0}ms)` : ''}]`,
         data: {
           ...(qualifiedRef ? { ref: qualifiedRef } : {}),
           ...(typeof resolvedX === 'number' ? { x: resolvedX } : {}),
@@ -4494,6 +5050,12 @@ export async function executeAgentDesktopAction(
           method: bgRes.method,
           detail: bgRes.detail,
           hwnd: bgRes.hwnd,
+          ...(bgRes.rootHwnd !== undefined ? { root_hwnd: bgRes.rootHwnd } : {}),
+          ...(bgRes.targetClass ? { target_class: bgRes.targetClass } : {}),
+          ...(bgRes.ghostWake !== undefined ? { ghost_wake: bgRes.ghostWake } : {}),
+          ...(typeof bgRes.wakeMs === 'number' ? { wake_ms: bgRes.wakeMs } : {}),
+          ...(typeof bgRes.clientX === 'number' ? { client_x: bgRes.clientX } : {}),
+          ...(typeof bgRes.clientY === 'number' ? { client_y: bgRes.clientY } : {}),
           window_title: bgRes.windowTitle,
           element_name: bgRes.elementName || refMeta?.name,
           element_role: bgRes.elementRole || refMeta?.role,
@@ -4739,15 +5301,20 @@ export async function executeAgentDesktopAction(
           sessionId: sessionState.sessionId,
           snapshotId: agentState.lastSnapshotId || sessionState.lastSnapshotId,
           deliveryMode,
-          starCursorActive: Boolean(chatBubbleText && typeof targetCursorX === 'number'),
+          starCursorActive: Boolean(bgKey.ok && chatBubbleText && typeof targetCursorX === 'number'),
           chatBubbleText,
-          summary: `✅ [agent_desktop:press] 已在后台向目标窗口透传投递按键 [${combo}] (${bgKey.detail})`,
+          summary: bgKey.ok
+            ? `✅ [agent_desktop:press] 已在后台向目标窗口透传投递按键 [${combo}] (${bgKey.detail}${bgKey.ghostWake ? ` · 零闪烁唤醒全遮挡Chromium(${bgKey.wakeMs ?? 0}ms)` : ''})`
+            : `❌ [agent_desktop:press] 后台透传按键 [${combo}] 失败 (${bgKey.detail})`,
           data: {
             key: combo,
             method: bgKey.method,
             detail: bgKey.detail,
             hwnd: bgKey.hwnd,
+            ...(bgKey.targetClass ? { target_class: bgKey.targetClass } : {}),
+            ...(bgKey.ghostWake !== undefined ? { ghost_wake: bgKey.ghostWake } : {}),
           },
+          ...(!bgKey.ok && bgKey.error ? { error: { code: bgKey.method, message: bgKey.error } } : {}),
         })
       }
       cliArgs = [...globalFlags, 'press']
@@ -4865,12 +5432,72 @@ export async function executeAgentDesktopAction(
       throw new Error(`未知的 agent_desktop 动作: ${String(action)}`)
   }
 
-  let res = await runAgentDesktopCli(cliArgs, {
-    stdinText,
-    sessionId: sessionState.sessionId,
-    agentId: effectiveAgentId,
-    timeoutMs: Math.max(35000, (args.timeoutMs ?? 0) + 10000),
-  })
+  const cliTimeoutMs = Math.max(35000, (args.timeoutMs ?? 0) + 10000)
+  const canUseOccludedChromiumWake =
+    process.platform === 'win32' &&
+    !isHeaded &&
+    (action === 'snapshot' || action === 'find') &&
+    Boolean(finalTargetHwnd || effectiveApp)
+
+  let res: AgentDesktopCliResponse
+  let usedInitialGhostWake = false
+  if (canUseOccludedChromiumWake && isRecentlyOccludedChromiumWindow(finalTargetHwnd, effectiveApp)) {
+    const wokenRun = await withWindowsOccludedChromiumWake(
+      {
+        windowHandle: finalTargetHwnd,
+        app: effectiveApp,
+        holdTimeoutMs: Math.min(20000, Math.max(10000, args.timeoutMs ?? 12000)),
+      },
+      async () =>
+        await runAgentDesktopCli(cliArgs, {
+          stdinText,
+          sessionId: sessionState.sessionId,
+          agentId: effectiveAgentId,
+          timeoutMs: cliTimeoutMs,
+        }),
+    )
+    usedInitialGhostWake = wokenRun.woke
+    res = wokenRun.result
+  } else {
+    res = await runAgentDesktopCli(cliArgs, {
+      stdinText,
+      sessionId: sessionState.sessionId,
+      agentId: effectiveAgentId,
+      timeoutMs: cliTimeoutMs,
+    })
+  }
+
+  // Windows 下若目标为 100% 遮挡进入休眠的 Chromium/Electron 窗口导致 UIA snapshot/find 超时或返回 1 节点空壳，
+  // 自动在零闪烁隐形唤醒下重试一次，无需重启目标客户端，也不抢占用户前台焦点！
+  const snapshotLooksOccluded =
+    action === 'snapshot' &&
+    res.envelope?.ok === true &&
+    Number((res.envelope.data as Record<string, unknown> | undefined)?.nodes_observed ?? 99) <= 1 &&
+    (res.envelope.data as Record<string, unknown> | undefined)?.complete === false
+  const cliTimedOut =
+    res.envelope?.ok === false &&
+    (res.envelope.error?.code === 'TIMEOUT' || /deadline|timeout/i.test(res.envelope.error?.message || ''))
+  if (canUseOccludedChromiumWake && !usedInitialGhostWake && (cliTimedOut || snapshotLooksOccluded)) {
+    const retryRun = await withWindowsOccludedChromiumWake(
+      {
+        windowHandle: finalTargetHwnd,
+        app: effectiveApp,
+        holdTimeoutMs: Math.min(20000, Math.max(10000, args.timeoutMs ?? 12000)),
+      },
+      async woke => {
+        if (!woke) return undefined
+        return await runAgentDesktopCli(cliArgs, {
+          stdinText,
+          sessionId: sessionState.sessionId,
+          agentId: effectiveAgentId,
+          timeoutMs: Math.min(22000, cliTimeoutMs),
+        })
+      },
+    )
+    if (retryRun.woke && retryRun.result?.envelope?.ok) {
+      res = retryRun.result
+    }
+  }
 
   // Windows / macOS 下若目标窗口处于最小化状态导致报错 WINDOW_MINIMIZED，自动在后台无感恢复并重试，不抢夺用户前台窗口
   if (
@@ -5144,6 +5771,7 @@ function unregisterToolSafely(ctx: Context, toolName: string): void {
 ;(globalThis as Record<string, unknown>).__ghostPawDesktopRuntime = {
   executeAgentDesktopAction,
   executeWindowsBackgroundPointAction,
+  executeWindowsBackgroundPointActionAsync,
   executeMacosBackgroundPointAction,
   resolveMacosNativeHelperPath,
   findBestRefAtPoint,

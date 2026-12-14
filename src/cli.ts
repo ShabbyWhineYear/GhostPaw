@@ -48,7 +48,7 @@ function parseCliFlags(argv: readonly string[]): Record<string, string | boolean
 }
 
 function printHelp(): void {
-  console.log(`GhostPaw v0.1.0 — Phantom Background Computer-Use & Multi-Agent Neon Hollow Cursor Engine
+  console.log(`GhostPaw v0.1.1 — Phantom Background Computer-Use & Multi-Agent Neon Hollow Cursor Engine
 
 Usage:
   ghost-paw mcp                                     Start Standard MCP Server over stdio
@@ -93,7 +93,7 @@ async function main(): Promise<void> {
   }
 
   if (args.includes('--version') || args.includes('-v')) {
-    console.log('0.1.0')
+    console.log('0.1.1')
     return
   }
 

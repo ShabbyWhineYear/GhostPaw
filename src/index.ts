@@ -43,6 +43,7 @@ export {
   executeMacosBackgroundPointActionAsync,
   executeWindowsBackgroundPointAction,
   executeWindowsBackgroundPointActionAsync,
+  withWindowsOccludedChromiumWake,
   ensureAgentDesktopSession,
   configureStarCursorOverlay,
   presentDesktopActionCursor,

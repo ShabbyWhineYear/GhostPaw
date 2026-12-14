@@ -196,11 +196,12 @@ export declare function findBestRefAtPoint(x: number, y: number, sessionKey?: st
     readonly app?: string;
 }): CachedRefMeta | undefined;
 export interface WindowsBackgroundPointActionOptions {
-    readonly action: 'click' | 'left_click' | 'double_click' | 'triple_click' | 'right_click' | 'type' | 'set_value' | 'clear' | 'toggle' | 'check' | 'uncheck' | 'scroll' | 'key' | 'hotkey' | 'restore_no_activate' | 'focus_no_activate' | 'launch_background' | 'move_window_background' | 'resize_window_background';
+    readonly action: 'click' | 'left_click' | 'double_click' | 'triple_click' | 'right_click' | 'type' | 'set_value' | 'clear' | 'toggle' | 'check' | 'uncheck' | 'scroll' | 'key' | 'hotkey' | 'restore_no_activate' | 'focus_no_activate' | 'launch_background' | 'move_window_background' | 'resize_window_background' | 'hold_chromium_wake';
     readonly x?: number;
     readonly y?: number;
     readonly width?: number;
     readonly height?: number;
+    readonly holdTimeoutMs?: number;
     readonly hasExplicitCoord?: boolean;
     readonly text?: string;
     readonly clearFirst?: boolean;
@@ -223,6 +224,10 @@ export interface WindowsBackgroundPointActionResult {
     readonly elementRole?: string;
     readonly automationId?: string;
     readonly hwnd?: number;
+    readonly rootHwnd?: number;
+    readonly targetClass?: string;
+    readonly ghostWake?: boolean;
+    readonly wakeMs?: number;
     readonly screenX?: number;
     readonly screenY?: number;
     readonly clientX?: number;
@@ -240,6 +245,18 @@ export declare function executeMacosBackgroundPointAction(options: WindowsBackgr
 export declare function executeMacosBackgroundPointActionAsync(options: WindowsBackgroundPointActionOptions): Promise<WindowsBackgroundPointActionResult>;
 export declare function executeWindowsBackgroundPointAction(options: WindowsBackgroundPointActionOptions): WindowsBackgroundPointActionResult;
 export declare function executeWindowsBackgroundPointActionAsync(options: WindowsBackgroundPointActionOptions): Promise<WindowsBackgroundPointActionResult>;
+/**
+ * Windows 下对 100% 遮挡进入休眠的 Chromium/Electron 窗口保持零闪烁隐形唤醒，直到回调 `fn` 结束并强制归位恢复。
+ * 供 `snapshot` / `find` 在全遮挡导致 UIA 超时或返回空树时自动无感恢复使用。
+ */
+export declare function withWindowsOccludedChromiumWake<T>(options: {
+    readonly windowHandle?: number;
+    readonly app?: string;
+    readonly holdTimeoutMs?: number;
+}, fn: (woke: boolean) => Promise<T>): Promise<{
+    readonly woke: boolean;
+    readonly result: T;
+}>;
 /**
  * 将简写引用（如 `e5` 或 `@e5`）自动补全为带最新 `snapshot_id` 的完整引用（`@<snapshot_id>:e5`）
  */
