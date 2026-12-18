@@ -26,6 +26,68 @@ import type { Context } from '@deepseek-ai/cordis'
 import { STAR_CURSOR_DATA_URI, GHOSTPAW_CURSOR_HOTSPOT } from '../cursor-asset.js'
 import type { ComputerImageAttachmentRef } from '../computer-use/index.js'
 import { extractTarGzBuffer } from '../tar-utils.js'
+import {
+  WIN32_BG_SCRIPT_VERSION,
+  buildWin32BgV6Script,
+  ensureWin32BgV6Assets,
+  normalizeWin32BgOptions,
+  parseWin32BgOutput,
+  Win32BgDaemon,
+  executeWin32BgOneShotSync,
+  executeWin32BgOneShotAsync,
+  getSharedWin32BgDaemon,
+  shutdownWindowsBgDaemon,
+  type WindowsBackgroundPointActionOptions,
+  type WindowsBackgroundPointActionResult,
+} from './win32-bg-daemon.js'
+import {
+  HeldInputTracker,
+  globalHeldInputTracker,
+  formatHeldInputsReminder,
+  type HeldInputKind,
+  type HeldMouseButton,
+  type HeldInputRecord,
+  type HeldInputScope,
+  type ReleaseHeldInputsResult,
+  type HeldInputReleaseDispatcher,
+} from './held-inputs.js'
+import {
+  WindowActivityMonitor,
+  globalWindowActivityMonitor,
+  SnapshotDiffTracker,
+  globalSnapshotDiffTracker,
+  type WatchedWindowRecord,
+  type WindowActivityObservation,
+  type SnapshotDiffResult,
+} from './window-monitor.js'
+
+export {
+  WIN32_BG_SCRIPT_VERSION,
+  buildWin32BgV6Script,
+  ensureWin32BgV6Assets,
+  Win32BgDaemon,
+  shutdownWindowsBgDaemon,
+  HeldInputTracker,
+  globalHeldInputTracker,
+  formatHeldInputsReminder,
+  WindowActivityMonitor,
+  globalWindowActivityMonitor,
+  SnapshotDiffTracker,
+  globalSnapshotDiffTracker,
+}
+export type {
+  WindowsBackgroundPointActionOptions,
+  WindowsBackgroundPointActionResult,
+  HeldInputKind,
+  HeldMouseButton,
+  HeldInputRecord,
+  HeldInputScope,
+  ReleaseHeldInputsResult,
+  HeldInputReleaseDispatcher,
+  WatchedWindowRecord,
+  WindowActivityObservation,
+  SnapshotDiffResult,
+}
 
 /**
  * 彻底剥离返回对象中的 `undefined` 字段，防止 Cordis 抛出 `value is not lossless JSON`
@@ -1574,67 +1636,6 @@ export function findBestRefAtPoint(
   return bestContaining?.meta ?? bestNearest?.meta
 }
 
-export interface WindowsBackgroundPointActionOptions {
-  readonly action:
-    | 'click'
-    | 'left_click'
-    | 'double_click'
-    | 'triple_click'
-    | 'right_click'
-    | 'type'
-    | 'set_value'
-    | 'clear'
-    | 'toggle'
-    | 'check'
-    | 'uncheck'
-    | 'scroll'
-    | 'key'
-    | 'hotkey'
-    | 'restore_no_activate'
-    | 'focus_no_activate'
-    | 'launch_background'
-    | 'move_window_background'
-    | 'resize_window_background'
-    | 'hold_chromium_wake'
-  readonly x?: number
-  readonly y?: number
-  readonly width?: number
-  readonly height?: number
-  readonly holdTimeoutMs?: number
-  readonly hasExplicitCoord?: boolean
-  readonly text?: string
-  readonly clearFirst?: boolean
-  readonly pressEnter?: boolean
-  readonly key?: string
-  readonly direction?: 'up' | 'down' | 'left' | 'right'
-  readonly amount?: number
-  readonly app?: string
-  readonly windowHandle?: number
-  readonly elementName?: string
-  readonly elementRole?: string
-  readonly automationId?: string
-}
-
-export interface WindowsBackgroundPointActionResult {
-  readonly ok: boolean
-  readonly method: string
-  readonly detail: string
-  readonly windowTitle?: string
-  readonly elementName?: string
-  readonly elementRole?: string
-  readonly automationId?: string
-  readonly hwnd?: number
-  readonly rootHwnd?: number
-  readonly targetClass?: string
-  readonly ghostWake?: boolean
-  readonly wakeMs?: number
-  readonly screenX?: number
-  readonly screenY?: number
-  readonly clientX?: number
-  readonly clientY?: number
-  readonly error?: string
-}
-
 const WINDOWS_APP_ALIAS_GROUPS: ReadonlyArray<ReadonlyArray<string>> = [
   ['calc', 'calculator', 'calculatorapp', '计算器'],
   ['notepad', 'textedit', '记事本', '文本编辑'],
@@ -1705,1500 +1706,16 @@ export function parseWindowHandleFromId(windowId?: string): number | undefined {
   return undefined
 }
 
-const WIN32_BG_SCRIPT_VERSION = 'v5.0'
-
-/**
- * Windows 100% 后台遮挡穿透引擎 (`GhostPawWin32BgV5`)：
- * - **彻底零焦点争抢、零 Z 序变动、零全遮挡 Chromium 黑洞**：
- *   1) 启动即开启 Per-Monitor V2 DPI 感知 (`SetProcessDpiAwarenessContext(-4)`)，多屏混 DPI (如 100% + 175%) 坐标 1:1 对齐；
- *   2) 彻底排除禁用子句柄 (`!IsWindowEnabled`) 与 Chromium/Electron GPU 渲染占位句柄 (`Intermediate D3D Window`)，防止 `PostMessageW` 落入 GPU 进程黑洞；
- *   3) 对 100% 被遮蔽导致 `NativeWindowOcclusionTrackerWin` 休眠的 Chromium/Electron 窗口 (`Chrome_RenderWidgetHostHWND` 被隐藏或整窗被完全覆盖)，采用零闪烁隐形唤醒 (`Hide Intermediate D3D` + `WS_EX_LAYERED alpha=1 | WS_EX_TRANSPARENT` + `SWP_NOACTIVATE` + 1px 触发重算 -> 投递消息 -> `finally` 严密归位至原可见上层窗口之下并恢复样式)，全程 0% 视觉闪烁、0 焦点抢占、0 物理鼠标移动；
- *   4) 对 Windows 11 UWP 计算器 (`CalculatorApp.exe` / `Windows.UI.Core.CoreWindow`)，直接将按钮点击映射为向 `CoreWindow` 子句柄投递 `PostMessageW(coreHwnd, WM_KEYDOWN, vk, 1)`，彻底绕过 UWP XAML `InvokePattern.Invoke()` 内部强制激活窗口的底层缺陷；
- *   5) 对 Windows 11 记事本 (`RichEditD2DPT`) 等编辑控件，优先使用 `EM_SETSEL` + `EM_REPLACESEL` 无焦点后台写入；
- *   6) `restore_no_activate` 同时兼容最小化 (`IsIconic`) 与最大化 (`IsZoomed`) 窗口的后台无感还原；支持 `hold_chromium_wake` 协助 `snapshot`/`find` 自动唤醒全遮挡 Chromium UIA 树。
- */
-let win32BgScriptEnsuredVersion = ''
-
 function prepareWindowsBgInvocation(options: WindowsBackgroundPointActionOptions): {
   scriptPath: string
   dllPath: string
+  wgcDllPath: string
   payloadB64: string
 } {
-  const normalizedOptions: WindowsBackgroundPointActionOptions = {
-    ...options,
-    hasExplicitCoord:
-      options.hasExplicitCoord ??
-      (typeof options.x === 'number' &&
-        Number.isFinite(options.x) &&
-        typeof options.y === 'number' &&
-        Number.isFinite(options.y)),
-  }
+  const normalizedOptions = normalizeWin32BgOptions(options)
   const payloadB64 = Buffer.from(JSON.stringify(normalizedOptions), 'utf8').toString('base64')
-  const rootDir = getAgentDesktopRootDir()
-  const scriptPath = join(rootDir, `win32-bg-${WIN32_BG_SCRIPT_VERSION}.ps1`)
-  const dllPath = join(rootDir, `GhostPawWin32Bg_${WIN32_BG_SCRIPT_VERSION.replace(/[^a-zA-Z0-9]/g, '_')}.dll`)
-
-  const psScript = `\uFEFF# ${WIN32_BG_SCRIPT_VERSION}
-param(
-  [string]$PayloadB64 = "",
-  [string]$DllCachePath = ""
-)
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$reqJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($PayloadB64))
-$req = $reqJson | ConvertFrom-Json
-
-$csCode = @"
-using System;
-using System.Text;
-using System.Threading;
-using System.Diagnostics;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-
-public static class GhostPawWin32BgV5 {
-    [StructLayout(LayoutKind.Sequential)]
-    public struct POINT { public int X; public int Y; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
-
-    public class GhostWakeState {
-        public bool Active;
-        public IntPtr RootHwnd;
-        public IntPtr D3dHwnd;
-        public bool D3dWasVisible;
-        public int OrigExStyle;
-        public bool HadLayered;
-        public uint OrigCrKey;
-        public byte OrigAlpha;
-        public uint OrigLwaFlags;
-        public IntPtr OrigAbove;
-        public IntPtr PrevFg;
-        public IntPtr TopNormalBefore;
-        public bool WokeRwh;
-        public int WakeMs;
-    }
-
-    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-
-    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
-    [DllImport("user32.dll")] public static extern IntPtr ChildWindowFromPointEx(IntPtr hwndParent, POINT pt, uint uFlags);
-    [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
-    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
-    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
-    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
-    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-    [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
-    [DllImport("user32.dll")] public static extern int SetWindowLongW(IntPtr hWnd, int nIndex, int dwNewLong);
-    [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr hWnd, uint crKey, byte bAlpha, uint dwFlags);
-    [DllImport("user32.dll")] public static extern bool GetLayeredWindowAttributes(IntPtr hWnd, out uint pcrKey, out byte pbAlpha, out uint pdwFlags);
-    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr ShellExecuteW(IntPtr hwnd, string lpOperation, string lpFile, string lpParameters, string lpDirectory, int nShowCmd);
-
-    public static void TryEnablePerMonitorDpiAwareness() {
-        try {
-            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
-            SetProcessDpiAwarenessContext(new IntPtr(-4));
-        } catch {}
-    }
-
-    public static bool IsCloaked(IntPtr hWnd) {
-        if (hWnd == IntPtr.Zero) return false;
-        int cloaked = 0;
-        DwmGetWindowAttribute(hWnd, 14, out cloaked, 4);
-        return cloaked != 0;
-    }
-
-    public static void ForceForeground(IntPtr wantFg) {
-        if (wantFg == IntPtr.Zero || !IsWindow(wantFg)) return;
-        if (GetForegroundWindow() == wantFg) return;
-        uint fgPid = 0;
-        uint fgTid = GetWindowThreadProcessId(wantFg, out fgPid);
-        uint curTid = GetCurrentThreadId();
-        if (fgTid != 0 && fgTid != curTid) {
-            AttachThreadInput(curTid, fgTid, true);
-            BringWindowToTop(wantFg);
-            SetForegroundWindow(wantFg);
-            AttachThreadInput(curTid, fgTid, false);
-        }
-        if (GetForegroundWindow() != wantFg) {
-            keybd_event(0x12, 0, 0, UIntPtr.Zero);
-            SetForegroundWindow(wantFg);
-            keybd_event(0x12, 0, 2, UIntPtr.Zero);
-        }
-    }
-
-    public static string GetTitle(IntPtr hWnd) {
-        if (hWnd == IntPtr.Zero) return "";
-        StringBuilder sb = new StringBuilder(512);
-        GetWindowTextW(hWnd, sb, 512);
-        return sb.ToString();
-    }
-
-    public static string GetClass(IntPtr hWnd) {
-        if (hWnd == IntPtr.Zero) return "";
-        StringBuilder sb = new StringBuilder(256);
-        GetClassNameW(hWnd, sb, 256);
-        return sb.ToString();
-    }
-
-    public static bool IsNonInputRenderChildClass(string cls) {
-        if (string.IsNullOrEmpty(cls)) return false;
-        return cls.IndexOf("Intermediate D3D Window", StringComparison.OrdinalIgnoreCase) >= 0;
-    }
-
-    public static bool IsChromiumRootClass(string cls) {
-        if (string.IsNullOrEmpty(cls)) return false;
-        return cls.StartsWith("Chrome_WidgetWin_", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(cls, "CefBrowserWindow", StringComparison.OrdinalIgnoreCase);
-    }
-
-    public static IntPtr FindChromiumRenderWidgetHost(IntPtr root) {
-        if (root == IntPtr.Zero) return IntPtr.Zero;
-        IntPtr found = IntPtr.Zero;
-        EnumChildWindows(root, (child, lParam) => {
-            string cls = GetClass(child);
-            if (cls.IndexOf("RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase) >= 0) {
-                found = child;
-                return false;
-            }
-            return true;
-        }, IntPtr.Zero);
-        return found;
-    }
-
-    public static IntPtr FindIntermediateD3DChild(IntPtr root) {
-        if (root == IntPtr.Zero) return IntPtr.Zero;
-        IntPtr found = IntPtr.Zero;
-        EnumChildWindows(root, (child, lParam) => {
-            string cls = GetClass(child);
-            if (IsNonInputRenderChildClass(cls)) {
-                found = child;
-                return false;
-            }
-            return true;
-        }, IntPtr.Zero);
-        return found;
-    }
-
-    public static bool IsChromiumWindow(IntPtr root) {
-        if (root == IntPtr.Zero) return false;
-        if (IsChromiumRootClass(GetClass(root))) return true;
-        return FindChromiumRenderWidgetHost(root) != IntPtr.Zero || FindIntermediateD3DChild(root) != IntPtr.Zero;
-    }
-
-    public static IntPtr GetNearestVisibleWindowAbove(IntPtr hWnd) {
-        if (hWnd == IntPtr.Zero) return IntPtr.Zero;
-        IntPtr cur = GetWindow(hWnd, 3); // GW_HWNDPREV
-        int guard = 0;
-        while (cur != IntPtr.Zero && guard++ < 500) {
-            if (cur != hWnd && IsWindowVisible(cur) && !IsIconic(cur) && !IsCloaked(cur)) {
-                string cls = GetClass(cur);
-                if (!string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(cls, "SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(cls, "Progman", StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(cls, "WorkerW", StringComparison.OrdinalIgnoreCase)) {
-                    string t = GetTitle(cur);
-                    if (!string.IsNullOrWhiteSpace(t) && !IsOverlayTitle(t)) {
-                        int exStyle = GetWindowLongW(cur, -20);
-                        if ((exStyle & 0x00000008) == 0 && (exStyle & 0x00000080) == 0) {
-                            RECT r;
-                            if (GetWindowRect(cur, out r) && (r.Right - r.Left) >= 60 && (r.Bottom - r.Top) >= 40) {
-                                return cur;
-                            }
-                        }
-                    }
-                }
-            }
-            cur = GetWindow(cur, 3);
-        }
-        return IntPtr.Zero;
-    }
-
-    public static bool IsWindowFullyOccluded(IntPtr target) {
-        if (target == IntPtr.Zero || !IsWindow(target) || !IsWindowVisible(target) || IsIconic(target)) return false;
-        RECT tr;
-        if (!GetWindowRect(target, out tr)) return false;
-        int tw = tr.Right - tr.Left;
-        int th = tr.Bottom - tr.Top;
-        if (tw <= 16 || th <= 16) return false;
-
-        List<RECT> occluders = new List<RECT>();
-        EnumWindows((h, l) => {
-            if (h == target) return false; // reached target in Z-order
-            if (!IsWindowVisible(h) || IsIconic(h) || IsCloaked(h)) return true;
-            int ex = GetWindowLongW(h, -20);
-            if ((ex & 0x00000020) != 0) return true; // WS_EX_TRANSPARENT
-            if ((ex & 0x00080000) != 0) {
-                uint ck; byte al; uint fl;
-                if (GetLayeredWindowAttributes(h, out ck, out al, out fl) && (fl & 0x02) != 0 && al < 255) {
-                    return true;
-                }
-            }
-            string cls = GetClass(h);
-            if (string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cls, "SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cls, "Progman", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cls, "WorkerW", StringComparison.OrdinalIgnoreCase)) {
-                return true;
-            }
-            string t = GetTitle(h);
-            if (IsOverlayTitle(t)) return true;
-            RECT r;
-            if (GetWindowRect(h, out r) && (r.Right - r.Left) >= 40 && (r.Bottom - r.Top) >= 30) {
-                // Only add if it intersects target
-                if (r.Left < tr.Right && r.Right > tr.Left && r.Top < tr.Bottom && r.Bottom > tr.Top) {
-                    occluders.Add(r);
-                }
-            }
-            return true;
-        }, IntPtr.Zero);
-
-        if (occluders.Count == 0) return false;
-        int insetX = Math.Min(12, Math.Max(4, tw / 20));
-        int insetY = Math.Min(12, Math.Max(4, th / 20));
-        for (int gx = 0; gx < 5; gx++) {
-            int px = tr.Left + insetX + ((tw - 2 * insetX) * gx) / 4;
-            for (int gy = 0; gy < 5; gy++) {
-                int py = tr.Top + insetY + ((th - 2 * insetY) * gy) / 4;
-                bool covered = false;
-                for (int k = 0; k < occluders.Count; k++) {
-                    RECT o = occluders[k];
-                    if (px >= o.Left && px < o.Right && py >= o.Top && py < o.Bottom) {
-                        covered = true;
-                        break;
-                    }
-                }
-                if (!covered) return false;
-            }
-        }
-        return true;
-    }
-
-    public static bool NeedsChromiumGhostWake(IntPtr rootHwnd) {
-        if (rootHwnd == IntPtr.Zero || !IsWindow(rootHwnd) || !IsChromiumWindow(rootHwnd)) return false;
-        IntPtr rwh = FindChromiumRenderWidgetHost(rootHwnd);
-        if (rwh != IntPtr.Zero && !IsWindowVisible(rwh)) return true;
-        return IsWindowFullyOccluded(rootHwnd);
-    }
-
-    public static GhostWakeState BeginChromiumGhostWake(IntPtr rootHwnd, IntPtr prevFg, IntPtr topNormalBefore, int maxWaitMs) {
-        GhostWakeState st = new GhostWakeState();
-        st.RootHwnd = rootHwnd;
-        st.PrevFg = prevFg;
-        st.TopNormalBefore = topNormalBefore;
-        if (rootHwnd == IntPtr.Zero || !IsWindow(rootHwnd)) return st;
-
-        st.OrigExStyle = GetWindowLongW(rootHwnd, -20);
-        st.HadLayered = (st.OrigExStyle & 0x00080000) != 0;
-        if (st.HadLayered) {
-            uint ck = 0; byte al = 255; uint fl = 0;
-            if (GetLayeredWindowAttributes(rootHwnd, out ck, out al, out fl)) {
-                st.OrigCrKey = ck;
-                st.OrigAlpha = al;
-                st.OrigLwaFlags = fl;
-            }
-        }
-        st.OrigAbove = GetNearestVisibleWindowAbove(rootHwnd);
-        st.D3dHwnd = FindIntermediateD3DChild(rootHwnd);
-        st.D3dWasVisible = (st.D3dHwnd != IntPtr.Zero) && IsWindowVisible(st.D3dHwnd);
-
-        bool hadRwhBefore = FindChromiumRenderWidgetHost(rootHwnd) != IntPtr.Zero;
-        RECT wr;
-        bool hasRect = GetWindowRect(rootHwnd, out wr);
-
-        st.Active = true;
-        // 1. Hide Intermediate D3D Window (DirectComposition GPU surface) & apply WS_EX_LAYERED(alpha=1) | WS_EX_TRANSPARENT
-        //    BEFORE changing Z-order so 0 pixels flicker over user's foreground window and user mouse passes through!
-        if (st.D3dWasVisible) {
-            ShowWindowAsync(st.D3dHwnd, 0); // SW_HIDE
-        }
-        int ghostEx = st.OrigExStyle | 0x00080000 | 0x00000020; // WS_EX_LAYERED | WS_EX_TRANSPARENT
-        SetWindowLongW(rootHwnd, -20, ghostEx);
-        SetLayeredWindowAttributes(rootHwnd, 0, 1, 0x00000002); // LWA_ALPHA = 1/255 (invisible yet >0 for occlusion tracker)
-
-        // 2. Lift above occluders WITHOUT activating (SWP_NOACTIVATE | SWP_NOOWNERZORDER) + 1px nudge to trigger EVENT_OBJECT_LOCATIONCHANGE
-        if (hasRect) {
-            SetWindowPos(rootHwnd, new IntPtr(-1), wr.Left + 1, wr.Top, 0, 0, 0x0211);
-            SetWindowPos(rootHwnd, new IntPtr(-1), wr.Left, wr.Top, 0, 0, 0x0211);
-        } else {
-            SetWindowPos(rootHwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0213);
-        }
-        if ((GetWindowLongW(rootHwnd, -20) & 0x00000008) == 0) {
-            // Retry via NOTOPMOST -> TOPMOST (needed on some Chromium WS_EX_NOREDIRECTIONBITMAP windows), then HWND_TOP fallback
-            SetWindowPos(rootHwnd, new IntPtr(-2), 0, 0, 0, 0, 0x0213);
-            if (hasRect) {
-                SetWindowPos(rootHwnd, new IntPtr(-1), wr.Left + 1, wr.Top, 0, 0, 0x0211);
-                SetWindowPos(rootHwnd, new IntPtr(-1), wr.Left, wr.Top, 0, 0, 0x0211);
-            } else {
-                SetWindowPos(rootHwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0213);
-            }
-        }
-        if ((GetWindowLongW(rootHwnd, -20) & 0x00000008) == 0) {
-            // Fallback: lift to HWND_TOP (0) without activation if OS ignored HWND_TOPMOST
-            if (hasRect) {
-                SetWindowPos(rootHwnd, IntPtr.Zero, wr.Left + 1, wr.Top, 0, 0, 0x0211);
-                SetWindowPos(rootHwnd, IntPtr.Zero, wr.Left, wr.Top, 0, 0, 0x0211);
-            } else {
-                SetWindowPos(rootHwnd, IntPtr.Zero, 0, 0, 0, 0, 0x0213);
-            }
-        }
-
-        // 3. Poll until Chrome_RenderWidgetHostHWND becomes visible (typically ~40ms)
-        int budget = Math.Max(120, Math.Min(1500, hadRwhBefore ? maxWaitMs : Math.Min(maxWaitMs, 260)));
-        Stopwatch sw = Stopwatch.StartNew();
-        while (sw.ElapsedMilliseconds < budget) {
-            IntPtr curD3d = FindIntermediateD3DChild(rootHwnd);
-            if (curD3d != IntPtr.Zero && IsWindowVisible(curD3d)) {
-                ShowWindowAsync(curD3d, 0);
-            }
-            IntPtr rwh = FindChromiumRenderWidgetHost(rootHwnd);
-            if (rwh != IntPtr.Zero && IsWindowVisible(rwh)) {
-                st.WokeRwh = true;
-                st.WakeMs = (int)sw.ElapsedMilliseconds;
-                break;
-            }
-            Thread.Sleep(18);
-        }
-        if (!st.WokeRwh) {
-            st.WakeMs = (int)sw.ElapsedMilliseconds;
-        }
-        return st;
-    }
-
-    public static void EndChromiumGhostWake(GhostWakeState st) {
-        if (st == null || !st.Active || st.RootHwnd == IntPtr.Zero || !IsWindow(st.RootHwnd)) return;
-        st.Active = false;
-        try {
-            // 1. Drop TOPMOST and place strictly behind original visible window above while STILL invisible!
-            if ((st.OrigExStyle & 0x00000008) == 0) {
-                SetWindowPos(st.RootHwnd, new IntPtr(-2), 0, 0, 0, 0, 0x0213);
-            }
-            IntPtr anchor = (st.OrigAbove != IntPtr.Zero && st.OrigAbove != st.RootHwnd && IsWindow(st.OrigAbove))
-                ? st.OrigAbove
-                : ((st.PrevFg != IntPtr.Zero && st.PrevFg != st.RootHwnd && IsWindow(st.PrevFg) &&
-                    !string.Equals(GetClass(st.PrevFg), "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase))
-                    ? st.PrevFg
-                    : st.TopNormalBefore);
-            if (anchor != IntPtr.Zero && anchor != st.RootHwnd && IsWindow(anchor)) {
-                SetWindowPos(st.RootHwnd, anchor, 0, 0, 0, 0, 0x0213);
-            }
-            // 2. Restore Intermediate D3D Window & original GWL_EXSTYLE
-            if (st.D3dWasVisible && st.D3dHwnd != IntPtr.Zero && IsWindow(st.D3dHwnd)) {
-                ShowWindowAsync(st.D3dHwnd, 8); // SW_SHOWNA
-            }
-            SetWindowLongW(st.RootHwnd, -20, st.OrigExStyle);
-            if (st.HadLayered && st.OrigLwaFlags != 0) {
-                SetLayeredWindowAttributes(st.RootHwnd, st.OrigCrKey, st.OrigAlpha, st.OrigLwaFlags);
-            }
-            RestoreForegroundAndZOrder(st.RootHwnd, st.PrevFg, st.OrigAbove, st.TopNormalBefore);
-        } catch {}
-    }
-
-    public static string GetProcName(IntPtr hWnd) {
-        if (hWnd == IntPtr.Zero) return "";
-        try {
-            uint pid = 0;
-            GetWindowThreadProcessId(hWnd, out pid);
-            if (pid == 0) return "";
-            string pName = Process.GetProcessById((int)pid).ProcessName ?? "";
-            if (string.Equals(pName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase)) {
-                IntPtr coreChild = FindCoreWindowChild(hWnd);
-                if (coreChild != IntPtr.Zero) {
-                    uint cpid = 0;
-                    GetWindowThreadProcessId(coreChild, out cpid);
-                    if (cpid != 0 && cpid != pid) {
-                        return Process.GetProcessById((int)cpid).ProcessName ?? pName;
-                    }
-                }
-            }
-            return pName;
-        } catch {
-            return "";
-        }
-    }
-
-    public static IntPtr FindCoreWindowChild(IntPtr root) {
-        if (root == IntPtr.Zero) return IntPtr.Zero;
-        IntPtr found = IntPtr.Zero;
-        EnumChildWindows(root, (child, lParam) => {
-            string cls = GetClass(child);
-            if (cls.IndexOf("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase) >= 0) {
-                found = child;
-                return false;
-            }
-            return true;
-        }, IntPtr.Zero);
-        return found;
-    }
-
-    public static IntPtr GetTopNormalWindow(IntPtr excludeHwnd) {
-        IntPtr found = IntPtr.Zero;
-        EnumWindows((h, l) => {
-            if (h == excludeHwnd || !IsWindowVisible(h) || IsIconic(h)) return true;
-            int cloaked = 0;
-            DwmGetWindowAttribute(h, 14, out cloaked, 4);
-            if (cloaked != 0) return true;
-            string cls = GetClass(h);
-            if (string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cls, "SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cls, "Progman", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cls, "WorkerW", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cls, "Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase)) {
-                return true;
-            }
-            string t = GetTitle(h);
-            if (string.IsNullOrWhiteSpace(t) || IsOverlayTitle(t)) return true;
-            int exStyle = GetWindowLongW(h, -20);
-            if ((exStyle & 0x00000008) != 0 || (exStyle & 0x00000080) != 0) return true;
-            found = h;
-            return false;
-        }, IntPtr.Zero);
-        return found;
-    }
-
-    public static void RestoreForegroundAndZOrder(IntPtr targetRoot, IntPtr prevFg, IntPtr prevAbove) {
-        RestoreForegroundAndZOrder(targetRoot, prevFg, prevAbove, GetTopNormalWindow(targetRoot));
-    }
-
-    public static void RestoreForegroundAndZOrder(IntPtr targetRoot, IntPtr prevFg, IntPtr prevAbove, IntPtr topNormalBefore) {
-        if (targetRoot == IntPtr.Zero) return;
-        IntPtr curFg = GetForegroundWindow();
-        IntPtr curAbove = GetNearestVisibleWindowAbove(targetRoot);
-        bool fgUnchanged = (prevFg == IntPtr.Zero || prevFg == targetRoot || curFg == prevFg);
-        bool zOrderUnchanged = (prevAbove == IntPtr.Zero || prevAbove == targetRoot || curAbove == prevAbove);
-        if (fgUnchanged && zOrderUnchanged && curFg != targetRoot) {
-            return;
-        }
-        IntPtr validTopNormal = (topNormalBefore != IntPtr.Zero && topNormalBefore != targetRoot && IsWindow(topNormalBefore))
-            ? topNormalBefore
-            : GetTopNormalWindow(targetRoot);
-        IntPtr validPrevFg = (prevFg != IntPtr.Zero && prevFg != targetRoot && IsWindow(prevFg) &&
-                              !string.Equals(GetClass(prevFg), "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase))
-            ? prevFg
-            : validTopNormal;
-        IntPtr insertAfter = (prevAbove != IntPtr.Zero && prevAbove != targetRoot && IsWindow(prevAbove) &&
-                              !string.Equals(GetClass(prevAbove), "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase))
-            ? prevAbove
-            : (validTopNormal != IntPtr.Zero ? validTopNormal : validPrevFg);
-        if (insertAfter != IntPtr.Zero && insertAfter != targetRoot) {
-            SetWindowPos(targetRoot, insertAfter, 0, 0, 0, 0, 0x0213); // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
-        }
-        if (validTopNormal != IntPtr.Zero && validTopNormal != targetRoot) {
-            SetWindowPos(validTopNormal, IntPtr.Zero, 0, 0, 0, 0, 0x0213); // HWND_TOP = 0
-        }
-        IntPtr wantFg = validPrevFg != IntPtr.Zero ? validPrevFg : validTopNormal;
-        if (wantFg != IntPtr.Zero && wantFg != targetRoot && GetForegroundWindow() != wantFg) {
-            uint fgPid = 0;
-            uint fgTid = GetWindowThreadProcessId(wantFg, out fgPid);
-            uint curTid = GetCurrentThreadId();
-            if (fgTid != 0 && fgTid != curTid) {
-                AttachThreadInput(curTid, fgTid, true);
-                BringWindowToTop(wantFg);
-                SetForegroundWindow(wantFg);
-                AttachThreadInput(curTid, fgTid, false);
-            }
-            if (GetForegroundWindow() != wantFg) {
-                keybd_event(0x12, 0, 0, UIntPtr.Zero);
-                SetForegroundWindow(wantFg);
-                keybd_event(0x12, 0, 2, UIntPtr.Zero);
-            }
-            if (insertAfter != IntPtr.Zero && insertAfter != targetRoot) {
-                SetWindowPos(targetRoot, insertAfter, 0, 0, 0, 0, 0x0213);
-            }
-            if (validTopNormal != IntPtr.Zero && validTopNormal != targetRoot) {
-                SetWindowPos(validTopNormal, IntPtr.Zero, 0, 0, 0, 0, 0x0213);
-            }
-        }
-    }
-
-    public static int[] TryGetCalcKeySequence(string autoId, string elName) {
-        string id = (autoId ?? "").Trim();
-        if (!string.IsNullOrEmpty(id)) {
-            switch (id) {
-                case "num0Button": return new int[] { 0x30 };
-                case "num1Button": return new int[] { 0x31 };
-                case "num2Button": return new int[] { 0x32 };
-                case "num3Button": return new int[] { 0x33 };
-                case "num4Button": return new int[] { 0x34 };
-                case "num5Button": return new int[] { 0x35 };
-                case "num6Button": return new int[] { 0x36 };
-                case "num7Button": return new int[] { 0x37 };
-                case "num8Button": return new int[] { 0x38 };
-                case "num9Button": return new int[] { 0x39 };
-                case "aButton": return new int[] { 0x41 };
-                case "bButton": return new int[] { 0x42 };
-                case "cButton": return new int[] { 0x43 };
-                case "dButton": return new int[] { 0x44 };
-                case "eButton": return new int[] { 0x45 };
-                case "fButton": return new int[] { 0x46 };
-                case "hexButton": return new int[] { 0x74 };
-                case "decButton": return new int[] { 0x75 };
-                case "octButton": return new int[] { 0x76 };
-                case "binButton": return new int[] { 0x77 };
-                case "plusButton": return new int[] { 0x6B };
-                case "minusButton": return new int[] { 0x6D };
-                case "multiplyButton": return new int[] { 0x6A };
-                case "divideButton": return new int[] { 0x6F };
-                case "equalButton": return new int[] { 0xBB };
-                case "decimalSeparatorButton": return new int[] { 0x6E };
-                case "backSpaceButton": return new int[] { 0x08 };
-                case "negateButton": return new int[] { 0x78 };
-                case "clearButton":
-                case "clearEntryButton":
-                    return new int[] { 0xBB, 0x30, 0x6A, 0x30, 0xBB };
-            }
-        }
-        string n = (elName ?? "").Trim().ToLowerInvariant();
-        if (string.IsNullOrEmpty(n)) return null;
-        switch (n) {
-            case "0": case "\\u96f6": return new int[] { 0x30 };
-            case "1": case "\\u4e00": return new int[] { 0x31 };
-            case "2": case "\\u4e8c": return new int[] { 0x32 };
-            case "3": case "\\u4e09": return new int[] { 0x33 };
-            case "4": case "\\u56db": return new int[] { 0x34 };
-            case "5": case "\\u4e94": return new int[] { 0x35 };
-            case "6": case "\\u516d": return new int[] { 0x36 };
-            case "7": case "\\u4e03": return new int[] { 0x37 };
-            case "8": case "\\u516b": return new int[] { 0x38 };
-            case "9": case "\\u4e5d": return new int[] { 0x39 };
-            case "a": return new int[] { 0x41 };
-            case "b": return new int[] { 0x42 };
-            case "c": return new int[] { 0x43 };
-            case "d": return new int[] { 0x44 };
-            case "e": return new int[] { 0x45 };
-            case "f": return new int[] { 0x46 };
-            case "+": case "\\u52a0": case "plus": return new int[] { 0x6B };
-            case "-": case "\\u51cf": case "minus": return new int[] { 0x6D };
-            case "*": case "\\u00d7": case "\\u4e58\\u4ee5": case "\\u4e58": case "multiply by": return new int[] { 0x6A };
-            case "/": case "\\u00f7": case "\\u9664\\u4ee5": case "\\u9664": case "divide by": return new int[] { 0x6F };
-            case "=": case "\\u7b49\\u4e8e": case "equals": case "enter": case "return": return new int[] { 0xBB };
-            case ".": case "\\u5c0f\\u6570\\u5206\\u9694\\u7b26": case "decimal separator": return new int[] { 0x6E };
-            case "backspace": case "\\u9000\\u683c": return new int[] { 0x08 };
-            case "\\u6b63\\u8d1f\\u53f7": case "positive negative": return new int[] { 0x78 };
-            case "clear": case "clear entry": case "ce": case "escape": case "esc":
-            case "\\u6e05\\u9664": case "\\u6e05\\u9664\\u6761\\u76ee":
-                return new int[] { 0xBB, 0x30, 0x6A, 0x30, 0xBB };
-        }
-        return null;
-    }
-
-    public static bool SendCalcKeysToCoreWindow(IntPtr coreHwnd, int[] vks) {
-        if (coreHwnd == IntPtr.Zero || vks == null || vks.Length == 0) return false;
-        for (int i = 0; i < vks.Length; i++) {
-            PostMessageW(coreHwnd, 0x0100, new IntPtr(vks[i]), new IntPtr(1));
-            if (vks.Length > 1 && i + 1 < vks.Length) {
-                Thread.Sleep(14);
-            }
-        }
-        return true;
-    }
-
-    public static bool IsOverlayTitle(string t) {
-        if (string.IsNullOrWhiteSpace(t)) return false;
-        return t.IndexOf("cursor-overlay", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               t.IndexOf("agent-desktop", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               t.IndexOf("ghostpaw-cursor", StringComparison.OrdinalIgnoreCase) >= 0;
-    }
-
-    public static string[] ExpandAppAliases(string appHint) {
-        if (string.IsNullOrWhiteSpace(appHint)) return new string[0];
-        string h = appHint.Trim().ToLowerInvariant();
-        if (h.EndsWith(".exe")) h = h.Substring(0, h.Length - 4).Trim();
-        if (h == "calc" || h == "calculator" || h == "calculatorapp" || h.Contains("\\u8ba1\\u7b97\\u5668")) {
-            return new string[] { h, "calc", "calculator", "calculatorapp", "\\u8ba1\\u7b97\\u5668" };
-        }
-        if (h == "notepad" || h.Contains("\\u8bb0\\u4e8b\\u672c")) {
-            return new string[] { h, "notepad", "\\u8bb0\\u4e8b\\u672c" };
-        }
-        if (h == "mspaint" || h == "paint" || h.Contains("\\u753b\\u56fe")) {
-            return new string[] { h, "mspaint", "paint", "\\u753b\\u56fe" };
-        }
-        if (h == "explorer" || h.Contains("\\u8d44\\u6e90\\u7ba1\\u7406\\u5668")) {
-            return new string[] { h, "explorer", "\\u6587\\u4ef6\\u8d44\\u6e90\\u7ba1\\u7406\\u5668", "\\u8d44\\u6e90\\u7ba1\\u7406\\u5668" };
-        }
-        if (h == "wps" || h == "et" || h == "wpp" || h.Contains("wps")) {
-            return new string[] { h, "wps", "et", "wpp", "\\u6587\\u5b57", "\\u8868\\u683c", "\\u6f14\\u793a" };
-        }
-        if (h == "weixin" || h == "wechat" || h.Contains("\\u5fae\\u4fe1")) {
-            return new string[] { h, "weixin", "wechat", "\\u5fae\\u4fe1" };
-        }
-        if (h == "msedge" || h == "edge" || h == "microsoft edge" || h == "browser" || h.Contains("\\u6d4f\\u89c8\\u5668")) {
-            return new string[] { "msedge", "microsoft edge", "edge" };
-        }
-        if (h == "chrome" || h == "google chrome") {
-            return new string[] { "chrome", "google chrome" };
-        }
-        return new string[] { h };
-    }
-
-    public static bool MatchesAppHint(IntPtr hWnd, string title, string[] aliases) {
-        if (aliases == null || aliases.Length == 0) return false;
-        string proc = GetProcName(hWnd);
-        bool wantsDeepseek = false;
-        foreach (string a in aliases) {
-            if (!string.IsNullOrEmpty(a) && a.IndexOf("deepseek", StringComparison.OrdinalIgnoreCase) >= 0) {
-                wantsDeepseek = true;
-                break;
-            }
-        }
-        if (!wantsDeepseek && !string.IsNullOrEmpty(title) && title.IndexOf("DeepSeek Harness", StringComparison.OrdinalIgnoreCase) >= 0) {
-            return false;
-        }
-        foreach (string a in aliases) {
-            if (string.IsNullOrWhiteSpace(a)) continue;
-            if (!string.IsNullOrEmpty(title) && title.IndexOf(a, StringComparison.OrdinalIgnoreCase) >= 0) return true;
-            if (!string.IsNullOrEmpty(proc) && proc.IndexOf(a, StringComparison.OrdinalIgnoreCase) >= 0) return true;
-        }
-        return false;
-    }
-
-    public static IntPtr FindRootWindow(int x, int y, bool hasCoord, string appHint, long explicitHwnd) {
-        IntPtr prevFg = GetForegroundWindow();
-        if (explicitHwnd > 0) {
-            IntPtr h = new IntPtr(explicitHwnd);
-            if (IsWindow(h)) {
-                if (IsIconic(h)) {
-                    ShowWindowAsync(h, 4); // SW_SHOWNOACTIVATE = 4
-                    RestoreForegroundAndZOrder(h, prevFg, prevFg);
-                }
-                return h;
-            }
-        }
-        string[] aliases = ExpandAppAliases(appHint);
-        IntPtr matchedByAppWithPoint = IntPtr.Zero;
-        IntPtr matchedByApp = IntPtr.Zero;
-        IntPtr matchedByPoint = IntPtr.Zero;
-        EnumWindows((hWnd, lParam) => {
-            if (!IsWindowVisible(hWnd) || IsCloaked(hWnd)) return true;
-            string title = GetTitle(hWnd);
-            if (string.IsNullOrWhiteSpace(title) || IsOverlayTitle(title) || title == "Program Manager") return true;
-            RECT r;
-            if (!GetWindowRect(hWnd, out r)) return true;
-            int w = r.Right - r.Left;
-            int h = r.Bottom - r.Top;
-            if (w < 60 && h < 40 && !IsIconic(hWnd)) return true;
-            bool hasPoint = hasCoord && (x >= r.Left && x <= r.Right && y >= r.Top && y <= r.Bottom);
-            if (aliases.Length > 0 && MatchesAppHint(hWnd, title, aliases)) {
-                if (hasPoint) {
-                    matchedByAppWithPoint = hWnd;
-                    return false;
-                }
-                if (matchedByApp == IntPtr.Zero) {
-                    matchedByApp = hWnd;
-                }
-            }
-            if (matchedByPoint == IntPtr.Zero && hasPoint) {
-                matchedByPoint = hWnd;
-            }
-            return true;
-        }, IntPtr.Zero);
-
-        IntPtr root = matchedByAppWithPoint != IntPtr.Zero
-            ? matchedByAppWithPoint
-            : (matchedByApp != IntPtr.Zero ? matchedByApp : matchedByPoint);
-        if (root == IntPtr.Zero && aliases.Length == 0 && hasCoord) {
-            POINT pt = new POINT { X = x, Y = y };
-            IntPtr wp = WindowFromPoint(pt);
-            if (wp != IntPtr.Zero) {
-                IntPtr anc = GetAncestor(wp, 2);
-                root = anc != IntPtr.Zero ? anc : wp;
-            }
-        }
-        if (root != IntPtr.Zero && IsIconic(root)) {
-            ShowWindowAsync(root, 4); // SW_SHOWNOACTIVATE = 4
-            RestoreForegroundAndZOrder(root, prevFg, prevFg);
-        }
-        return root;
-    }
-
-    public static bool IsEditClass(string cls) {
-        if (string.IsNullOrEmpty(cls)) return false;
-        return cls.IndexOf("RichEdit", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               string.Equals(cls, "Edit", StringComparison.OrdinalIgnoreCase) ||
-               cls.IndexOf("Scintilla", StringComparison.OrdinalIgnoreCase) >= 0;
-    }
-
-    public static IntPtr ResolveDeepestChild(IntPtr root, int screenX, int screenY, bool hasCoord) {
-        if (root == IntPtr.Zero) return IntPtr.Zero;
-        IntPtr bestChild = IntPtr.Zero;
-        long bestScore = long.MinValue;
-
-        EnumChildWindows(root, (child, lParam) => {
-            if (!IsWindowVisible(child) || !IsWindowEnabled(child)) return true;
-            string cls = GetClass(child);
-            if (IsNonInputRenderChildClass(cls)) return true;
-            RECT r;
-            if (!GetWindowRect(child, out r)) return true;
-            int w = r.Right - r.Left;
-            int h = r.Bottom - r.Top;
-            if (w <= 0 || h <= 0) return true;
-            bool containsPt = hasCoord && (screenX >= r.Left - 2 && screenX <= r.Right + 2 && screenY >= r.Top - 2 && screenY <= r.Bottom + 2);
-            bool isBridge = cls.IndexOf("DesktopChildSiteBridge", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            cls.IndexOf("InputSiteWindowClass", StringComparison.OrdinalIgnoreCase) >= 0;
-            bool isEdit = IsEditClass(cls);
-            bool isInteractiveLeaf = isEdit ||
-                                     cls.IndexOf("CoreWindow", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                     cls.IndexOf("RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                     cls.IndexOf("DirectUIHWND", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                     string.Equals(cls, "Button", StringComparison.OrdinalIgnoreCase);
-
-            if (containsPt) {
-                long area = (long)w * (long)h;
-                long score = 1000000L - Math.Min(900000L, area / 4);
-                if (isEdit) score += 700000L;
-                else if (isInteractiveLeaf) score += 450000L;
-                if (isBridge) score -= 650000L;
-                if (score >= bestScore) {
-                    bestScore = score;
-                    bestChild = child;
-                }
-            } else if (!hasCoord && isEdit) {
-                long score = 500000L;
-                if (score >= bestScore) {
-                    bestScore = score;
-                    bestChild = child;
-                }
-            } else if (!hasCoord && cls.IndexOf("RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase) >= 0) {
-                long score = 400000L;
-                if (score >= bestScore) {
-                    bestScore = score;
-                    bestChild = child;
-                }
-            } else if (isEdit && bestChild == IntPtr.Zero) {
-                bestScore = 100000L;
-                bestChild = child;
-            }
-            return true;
-        }, IntPtr.Zero);
-
-        if (bestChild != IntPtr.Zero) return bestChild;
-
-        if (hasCoord) {
-            IntPtr cur = root;
-            for (int depth = 0; depth < 16; depth++) {
-                POINT cpt = new POINT { X = screenX, Y = screenY };
-                ScreenToClient(cur, ref cpt);
-                IntPtr child = ChildWindowFromPointEx(cur, cpt, 0x0007); // CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT
-                if (child == IntPtr.Zero || child == cur) break;
-                if (!IsWindowEnabled(child) || IsNonInputRenderChildClass(GetClass(child))) break;
-                cur = child;
-            }
-            return cur;
-        }
-        return root;
-    }
-
-    public static bool ReplaceEditText(IntPtr editHwnd, string text, bool clearAll) {
-        if (editHwnd == IntPtr.Zero || !IsWindow(editHwnd)) return false;
-        IntPtr res;
-        if (clearAll) {
-            SendMessageTimeoutW(editHwnd, 0x00B1, IntPtr.Zero, new IntPtr(-1), 0x0002, 1500, out res);
-        } else {
-            SendMessageTimeoutW(editHwnd, 0x00B1, new IntPtr(-1), new IntPtr(-1), 0x0002, 1500, out res);
-        }
-        IntPtr ptr = Marshal.StringToHGlobalUni(text ?? "");
-        try {
-            IntPtr ok = SendMessageTimeoutW(editHwnd, 0x00C2, new IntPtr(1), ptr, 0x0002, 2000, out res);
-            return ok != IntPtr.Zero;
-        } finally {
-            Marshal.FreeHGlobal(ptr);
-        }
-    }
-
-    public static IntPtr PackLParam(int cx, int cy) {
-        int packed = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF);
-        return new IntPtr(packed);
-    }
-}
-"@
-
-if (-not ('GhostPawWin32BgV5' -as [type])) {
-  $loadedFromDll = $false
-  if (-not [string]::IsNullOrWhiteSpace($DllCachePath) -and (Test-Path -LiteralPath $DllCachePath)) {
-    try {
-      [void][System.Reflection.Assembly]::LoadFrom($DllCachePath)
-      if ('GhostPawWin32BgV5' -as [type]) { $loadedFromDll = $true }
-    } catch {}
-  }
-  if (-not $loadedFromDll) {
-    if (-not [string]::IsNullOrWhiteSpace($DllCachePath)) {
-      $tmpDll = "$DllCachePath.$PID.tmp.dll"
-      try {
-        Add-Type -TypeDefinition $csCode -OutputAssembly $tmpDll -ErrorAction Stop
-        if (-not (Test-Path -LiteralPath $DllCachePath)) {
-          Move-Item -LiteralPath $tmpDll -Destination $DllCachePath -Force -ErrorAction SilentlyContinue
-        }
-        $loadTarget = if (Test-Path -LiteralPath $DllCachePath) { $DllCachePath } else { $tmpDll }
-        [void][System.Reflection.Assembly]::LoadFrom($loadTarget)
-      } catch {
-        if (Test-Path -LiteralPath $DllCachePath) {
-          try { [void][System.Reflection.Assembly]::LoadFrom($DllCachePath) } catch { Add-Type -TypeDefinition $csCode }
-        } else {
-          Add-Type -TypeDefinition $csCode
-        }
-      } finally {
-        if (Test-Path -LiteralPath $tmpDll) {
-          Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
-        }
-      }
-    } else {
-      Add-Type -TypeDefinition $csCode
-    }
-  }
-}
-
-[GhostPawWin32BgV5]::TryEnablePerMonitorDpiAwareness()
-
-$hasCoord = ($req.hasExplicitCoord -eq $true)
-$x = if ($null -ne $req.x) { [int]$req.x } else { 500 }
-$y = if ($null -ne $req.y) { [int]$req.y } else { 400 }
-$appHint = if ($null -ne $req.app) { [string]$req.app } else { "" }
-$explicitHwnd = if ($null -ne $req.windowHandle) { [long]$req.windowHandle } else { 0 }
-$reqName = if ($null -ne $req.elementName) { ([string]$req.elementName).Trim() } else { "" }
-$reqRole = if ($null -ne $req.elementRole) { ([string]$req.elementRole).Trim().ToLower() } else { "" }
-$reqAutoId = if ($null -ne $req.automationId) { ([string]$req.automationId).Trim() } else { "" }
-
-if ($req.action -eq 'launch_background') {
-  $prevFg = [GhostPawWin32BgV5]::GetForegroundWindow()
-  $topNormalBefore = [GhostPawWin32BgV5]::GetTopNormalWindow([IntPtr]::Zero)
-  $shieldHwnd = if ($prevFg -ne [IntPtr]::Zero -and [GhostPawWin32BgV5]::IsWindowVisible($prevFg) -and -not [GhostPawWin32BgV5]::IsIconic($prevFg) -and [GhostPawWin32BgV5]::GetClass($prevFg) -ne 'Shell_TrayWnd') {
-    $prevFg
-  } else {
-    $topNormalBefore
-  }
-  $shieldWasTopmost = ($shieldHwnd -ne [IntPtr]::Zero) -and (([GhostPawWin32BgV5]::GetWindowLongW($shieldHwnd, -20) -band 0x00000008) -ne 0)
-
-  $existingHwnd = [GhostPawWin32BgV5]::FindRootWindow($x, $y, $hasCoord, $appHint, $explicitHwnd)
-  if ($existingHwnd -ne [IntPtr]::Zero) {
-    if ([GhostPawWin32BgV5]::IsIconic($existingHwnd)) {
-      if ($shieldHwnd -ne [IntPtr]::Zero -and -not $shieldWasTopmost) {
-        [void][GhostPawWin32BgV5]::SetWindowPos($shieldHwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0013)
-      }
-      [void][GhostPawWin32BgV5]::ShowWindowAsync($existingHwnd, 4)
-      Start-Sleep -Milliseconds 90
-      if ($shieldHwnd -ne [IntPtr]::Zero) {
-        if (-not $shieldWasTopmost) {
-          [void][GhostPawWin32BgV5]::SetWindowPos($shieldHwnd, [IntPtr](-2), 0, 0, 0, 0, 0x0013)
-        }
-        [void][GhostPawWin32BgV5]::SetWindowPos($existingHwnd, $shieldHwnd, 0, 0, 0, 0, 0x0013)
-        [void][GhostPawWin32BgV5]::SetWindowPos($shieldHwnd, [IntPtr]::Zero, 0, 0, 0, 0, 0x0013)
-        [GhostPawWin32BgV5]::ForceForeground($shieldHwnd)
-      }
-    }
-    Write-Output (ConvertTo-Json -Compress @{
-      ok = $true
-      method = 'win32-attach-existing-background'
-      windowTitle = [GhostPawWin32BgV5]::GetTitle($existingHwnd)
-      hwnd = $existingHwnd.ToInt64()
-      rootHwnd = $existingHwnd.ToInt64()
-    })
-    exit 0
-  }
-
-  if ($shieldHwnd -ne [IntPtr]::Zero -and -not $shieldWasTopmost) {
-    [void][GhostPawWin32BgV5]::SetWindowPos($shieldHwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0013)
-  }
-
-  $cleanHint = $appHint.Trim().ToLowerInvariant()
-  $exeToStart = if ($cleanHint -in @('edge', 'msedge', 'microsoft edge', 'browser', '浏览器')) {
-    'msedge.exe'
-  } elseif ($cleanHint -in @('chrome', 'google chrome')) {
-    'chrome.exe'
-  } else {
-    $appHint.Trim()
-  }
-
-  $seRes = [GhostPawWin32BgV5]::ShellExecuteW([IntPtr]::Zero, "open", $exeToStart, $null, $null, 4)
-  if ($seRes.ToInt64() -le 32) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $exeToStart
-    $psi.UseShellExecute = $true
-    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Minimized
-    [void][System.Diagnostics.Process]::Start($psi)
-  }
-
-  $launchedHwnd = [IntPtr]::Zero
-  for ($tick = 0; $tick -lt 260; $tick++) {
-    Start-Sleep -Milliseconds 16
-    if ($shieldHwnd -ne [IntPtr]::Zero) {
-      [GhostPawWin32BgV5]::ForceForeground($shieldHwnd)
-    }
-    $launchedHwnd = [GhostPawWin32BgV5]::FindRootWindow($x, $y, $false, $appHint, 0)
-    if ($launchedHwnd -ne [IntPtr]::Zero -and $launchedHwnd -ne $shieldHwnd) {
-      if ([GhostPawWin32BgV5]::IsIconic($launchedHwnd)) {
-        [void][GhostPawWin32BgV5]::ShowWindowAsync($launchedHwnd, 4)
-      }
-      $isUwpFrame = ([GhostPawWin32BgV5]::GetClass($launchedHwnd) -eq 'ApplicationFrameWindow')
-      $readyTicks = 0
-      for ($guard = 0; $guard -lt 110; $guard++) {
-        Start-Sleep -Milliseconds 18
-        if ([GhostPawWin32BgV5]::IsIconic($launchedHwnd)) {
-          [void][GhostPawWin32BgV5]::ShowWindowAsync($launchedHwnd, 4)
-        }
-        if ($shieldHwnd -ne [IntPtr]::Zero) {
-          [GhostPawWin32BgV5]::ForceForeground($shieldHwnd)
-        }
-        $uncloaked = (-not [GhostPawWin32BgV5]::IsCloaked($launchedHwnd))
-        $coreReady = (-not $isUwpFrame) -or ([GhostPawWin32BgV5]::FindCoreWindowChild($launchedHwnd) -ne [IntPtr]::Zero)
-        if ($uncloaked -and $coreReady -and -not [GhostPawWin32BgV5]::IsIconic($launchedHwnd)) {
-          $readyTicks++
-          if ($readyTicks -ge 36) { break }
-        }
-      }
-      break
-    }
-  }
-
-  if ($shieldHwnd -ne [IntPtr]::Zero) {
-    if (-not $shieldWasTopmost) {
-      [void][GhostPawWin32BgV5]::SetWindowPos($shieldHwnd, [IntPtr](-2), 0, 0, 0, 0, 0x0013)
-    }
-    if ($launchedHwnd -ne [IntPtr]::Zero -and $launchedHwnd -ne $shieldHwnd) {
-      [void][GhostPawWin32BgV5]::SetWindowPos($launchedHwnd, $shieldHwnd, 0, 0, 0, 0, 0x0013)
-    }
-    [void][GhostPawWin32BgV5]::SetWindowPos($shieldHwnd, [IntPtr]::Zero, 0, 0, 0, 0, 0x0013)
-    [GhostPawWin32BgV5]::ForceForeground($shieldHwnd)
-  }
-
-  Write-Output (ConvertTo-Json -Compress @{
-    ok = ($launchedHwnd -ne [IntPtr]::Zero)
-    method = 'win32-launch-background-noactivate'
-    windowTitle = [GhostPawWin32BgV5]::GetTitle($launchedHwnd)
-    hwnd = $launchedHwnd.ToInt64()
-    rootHwnd = $launchedHwnd.ToInt64()
-  })
-  exit 0
-}
-
-$prevFgBeforeAction = [GhostPawWin32BgV5]::GetForegroundWindow()
-$rootHwnd = [GhostPawWin32BgV5]::FindRootWindow($x, $y, $hasCoord, $appHint, $explicitHwnd)
-$topNormalBeforeAction = [GhostPawWin32BgV5]::GetTopNormalWindow($rootHwnd)
-$prevAboveBeforeAction = if ($rootHwnd -ne [IntPtr]::Zero) { [GhostPawWin32BgV5]::GetNearestVisibleWindowAbove($rootHwnd) } else { [IntPtr]::Zero }
-$winTitle = [GhostPawWin32BgV5]::GetTitle($rootHwnd)
-$coreHwnd = [GhostPawWin32BgV5]::FindCoreWindowChild($rootHwnd)
-
-if ($req.action -eq 'hold_chromium_wake') {
-  if ($rootHwnd -eq [IntPtr]::Zero -or -not [GhostPawWin32BgV5]::NeedsChromiumGhostWake($rootHwnd)) {
-    Write-Output "GHOST_WAKE_SKIP"
-    [Console]::Out.Flush()
-    exit 0
-  }
-  $holdMs = if ($null -ne $req.holdTimeoutMs) { [Math]::Max(1000, [Math]::Min(25000, [int]$req.holdTimeoutMs)) } else { 10000 }
-  $wakeState = [GhostPawWin32BgV5]::BeginChromiumGhostWake($rootHwnd, $prevFgBeforeAction, $topNormalBeforeAction, 500)
-  try {
-    Write-Output ("GHOST_WAKE_READY:" + $wakeState.WakeMs)
-    [Console]::Out.Flush()
-    $readTask = [Console]::In.ReadLineAsync()
-    $swHold = [System.Diagnostics.Stopwatch]::StartNew()
-    while (-not $readTask.IsCompleted -and $swHold.ElapsedMilliseconds -lt $holdMs) {
-      $curD3d = [GhostPawWin32BgV5]::FindIntermediateD3DChild($rootHwnd)
-      if ($curD3d -ne [IntPtr]::Zero -and [GhostPawWin32BgV5]::IsWindowVisible($curD3d)) {
-        [void][GhostPawWin32BgV5]::ShowWindowAsync($curD3d, 0)
-      }
-      [void]$readTask.Wait(40)
-    }
-  } finally {
-    [GhostPawWin32BgV5]::EndChromiumGhostWake($wakeState)
-  }
-  Write-Output "GHOST_WAKE_DONE"
-  [Console]::Out.Flush()
-  exit 0
-}
-
-if ($req.action -eq 'restore_no_activate' -or $req.action -eq 'focus_no_activate') {
-  if ($rootHwnd -ne [IntPtr]::Zero) {
-    $shouldRestore = [GhostPawWin32BgV5]::IsIconic($rootHwnd) -or ($req.action -eq 'restore_no_activate' -and [GhostPawWin32BgV5]::IsZoomed($rootHwnd))
-    if ($shouldRestore) {
-      [void][GhostPawWin32BgV5]::ShowWindowAsync($rootHwnd, 4) # SW_SHOWNOACTIVATE
-      Start-Sleep -Milliseconds 60
-      [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
-    }
-  }
-  Write-Output (ConvertTo-Json -Compress @{
-    ok = ($rootHwnd -ne [IntPtr]::Zero)
-    method = 'win32-passive-ready-no-zorder-change'
-    windowTitle = $winTitle
-    hwnd = $rootHwnd.ToInt64()
-    rootHwnd = $rootHwnd.ToInt64()
-  })
-  exit 0
-}
-
-if ($req.action -eq 'move_window_background') {
-  if ($rootHwnd -ne [IntPtr]::Zero) {
-    [void][GhostPawWin32BgV5]::SetWindowPos($rootHwnd, [IntPtr]::Zero, $x, $y, 0, 0, 0x0015)
-  }
-  Write-Output (ConvertTo-Json -Compress @{
-    ok = ($rootHwnd -ne [IntPtr]::Zero)
-    method = 'win32-move-window-noactivate'
-    windowTitle = $winTitle
-    hwnd = $rootHwnd.ToInt64()
-    rootHwnd = $rootHwnd.ToInt64()
-  })
-  exit 0
-}
-
-if ($req.action -eq 'resize_window_background') {
-  $w = if ($null -ne $req.width) { [int]$req.width } else { 800 }
-  $h = if ($null -ne $req.height) { [int]$req.height } else { 600 }
-  if ($rootHwnd -ne [IntPtr]::Zero) {
-    [void][GhostPawWin32BgV5]::SetWindowPos($rootHwnd, [IntPtr]::Zero, 0, 0, $w, $h, 0x0016)
-  }
-  Write-Output (ConvertTo-Json -Compress @{
-    ok = ($rootHwnd -ne [IntPtr]::Zero)
-    method = 'win32-resize-window-noactivate'
-    windowTitle = $winTitle
-    hwnd = $rootHwnd.ToInt64()
-    rootHwnd = $rootHwnd.ToInt64()
-  })
-  exit 0
-}
-
-if ($rootHwnd -eq [IntPtr]::Zero) {
-  Write-Output (ConvertTo-Json -Compress @{
-    ok = $false
-    method = 'win32-target-window-not-found'
-    error = "No matching Win32 window found for hwnd=$explicitHwnd app='$appHint' coord=($x,$y)"
-    hwnd = 0
-    rootHwnd = 0
-  })
-  exit 0
-}
-
-$rawKeyPrecheck = if ($req.action -in @('key', 'hotkey') -and $null -ne $req.key) { ([string]$req.key).Trim().ToLower() } else { "" }
-if ($rawKeyPrecheck -in @('alt+tab', 'alt+shift+tab', 'win+tab', 'meta+tab', 'super+tab')) {
-  Write-Output (ConvertTo-Json -Compress @{
-    ok = $false
-    method = 'win32-bg-os-hotkey-unsupported'
-    windowTitle = $winTitle
-    hwnd = $rootHwnd.ToInt64()
-    rootHwnd = $rootHwnd.ToInt64()
-    error = "System-global shell hotkey [$rawKeyPrecheck] cannot switch OS foreground via background HWND passthrough; pass physicalMouse=true only if explicit foreground switch is authorized."
-  })
-  exit 0
-}
-
-$isChromiumRoot = [GhostPawWin32BgV5]::IsChromiumWindow($rootHwnd)
-$ghostWakeState = $null
-$didGhostWake = $false
-$wakeMsVal = 0
-$actionOk = $true
-$actionErr = ""
-$uiaDone = $false
-$uiaMethod = ""
-$elName = $reqName
-$elRole = $reqRole
-$elAutoId = $reqAutoId
-$targetHwnd = $rootHwnd
-$targetClass = [GhostPawWin32BgV5]::GetClass($rootHwnd)
-$cpt = New-Object GhostPawWin32BgV5+POINT
-$cpt.X = $x
-$cpt.Y = $y
-
-try {
-  # 若目标为 100% 遮挡进入休眠的 Chromium/Electron 窗口，在投递点击/输入/滚动/按键前执行零闪烁隐形唤醒！
-  if ($isChromiumRoot -and $req.action -in @('click', 'left_click', 'double_click', 'triple_click', 'right_click', 'toggle', 'check', 'uncheck', 'type', 'set_value', 'clear', 'scroll', 'key', 'hotkey')) {
-    if ([GhostPawWin32BgV5]::NeedsChromiumGhostWake($rootHwnd)) {
-      $ghostWakeState = [GhostPawWin32BgV5]::BeginChromiumGhostWake($rootHwnd, $prevFgBeforeAction, $topNormalBeforeAction, 480)
-      $didGhostWake = ($null -ne $ghostWakeState -and $ghostWakeState.Active)
-      if ($didGhostWake) { $wakeMsVal = $ghostWakeState.WakeMs }
-    }
-  }
-
-  $targetHwnd = [GhostPawWin32BgV5]::ResolveDeepestChild($rootHwnd, $x, $y, $hasCoord)
-  if ($targetHwnd -eq [IntPtr]::Zero) { $targetHwnd = $rootHwnd }
-  $targetClass = [GhostPawWin32BgV5]::GetClass($targetHwnd)
-  $isEditHwnd = [GhostPawWin32BgV5]::IsEditClass($targetClass)
-
-  $cpt.X = $x
-  $cpt.Y = $y
-  [void][GhostPawWin32BgV5]::ScreenToClient($targetHwnd, [ref]$cpt)
-  $lParam = [GhostPawWin32BgV5]::PackLParam($cpt.X, $cpt.Y)
-
-  # 快速通道 1：对 Windows 11 UWP 计算器 (存在 CoreWindow 子句柄) 直接向 CoreWindow 投递零激活按键消息
-  if (-not $uiaDone -and $coreHwnd -ne [IntPtr]::Zero -and $req.action -in @('click', 'left_click', 'clear')) {
-    $fastCalcKeys = if ($req.action -eq 'clear') {
-      [int[]]@(0xBB, 0x30, 0x6A, 0x30, 0xBB)
-    } else {
-      [GhostPawWin32BgV5]::TryGetCalcKeySequence($reqAutoId, $reqName)
-    }
-    if ($null -ne $fastCalcKeys -and $fastCalcKeys.Length -gt 0) {
-      if ([GhostPawWin32BgV5]::SendCalcKeysToCoreWindow($coreHwnd, $fastCalcKeys)) {
-        $uiaDone = $true
-        $uiaMethod = "win32-uwp-corewindow-key-passthrough"
-      }
-    }
-  }
-
-  # 快速通道 2：对 Edit / RichEditD2DPT（如 Windows 11 记事本）优先使用后台无焦点 EM_SETSEL + EM_REPLACESEL 透传写入
-  if (-not $uiaDone -and $isEditHwnd -and ($req.action -eq 'type' -or $req.action -eq 'set_value' -or $req.action -eq 'clear')) {
-    $clearAll = ($req.action -eq 'set_value' -or $req.action -eq 'clear' -or $req.clearFirst -eq $true)
-    $txtToWrite = if ($req.action -eq 'clear') { "" } else { [string]$req.text }
-    if ($req.pressEnter -eq $true -and $req.action -ne 'clear') {
-      $txtToWrite = $txtToWrite + "\`r\`n"
-    }
-    if ([GhostPawWin32BgV5]::ReplaceEditText($targetHwnd, $txtToWrite, $clearAll)) {
-      $uiaDone = $true
-      $uiaMethod = if ($clearAll) { "win32-richedit-em-replacesel-set" } else { "win32-richedit-em-replacesel-append" }
-      $elRole = $targetClass
-    }
-  }
-
-  # 第一层：作用域严格锁定在目标窗口句柄 $rootHwnd 内部的 UIA 穿透引擎
-  # 注意：对 Chromium/Electron 窗口，若已有显式坐标且未指定控件名/AutomationId、或刚经过全遮挡唤醒，直接走第二层精准 PostMessageW，避免 UIA FindAll 扫描大 DOM 卡死超时！
-  $rwhCheck = if ($isChromiumRoot) { [GhostPawWin32BgV5]::FindChromiumRenderWidgetHost($rootHwnd) } else { [IntPtr]::Zero }
-  $skipChromiumUia = $isChromiumRoot -and (
-    $didGhostWake -or
-    ($hasCoord -and [string]::IsNullOrWhiteSpace($reqName) -and [string]::IsNullOrWhiteSpace($reqAutoId)) -or
-    ($rwhCheck -ne [IntPtr]::Zero -and -not [GhostPawWin32BgV5]::IsWindowVisible($rwhCheck))
-  )
-
-  if (-not $uiaDone -and -not $skipChromiumUia -and $rootHwnd -ne [IntPtr]::Zero -and $req.action -in @('click', 'left_click', 'toggle', 'check', 'uncheck', 'set_value', 'type', 'clear')) {
-    try {
-      Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase -ErrorAction SilentlyContinue
-      $searchRoots = New-Object System.Collections.Generic.List[System.Windows.Automation.AutomationElement]
-      $rEl = [System.Windows.Automation.AutomationElement]::FromHandle($rootHwnd)
-      if ($null -ne $rEl) { $searchRoots.Add($rEl) }
-      if ($coreHwnd -ne [IntPtr]::Zero -and $coreHwnd -ne $rootHwnd) {
-        $cEl = [System.Windows.Automation.AutomationElement]::FromHandle($coreHwnd)
-        if ($null -ne $cEl) { $searchRoots.Add($cEl) }
-      }
-
-      $bestEl = $null
-      $bestElScore = [double]::NegativeInfinity
-
-      foreach ($sRoot in $searchRoots) {
-        $descendants = $sRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Automation]::ControlViewCondition)
-        if ($null -eq $descendants) { continue }
-        for ($idx = 0; $idx -lt $descendants.Count; $idx++) {
-          $cand = $descendants[$idx]
-          try {
-            $rect = $cand.Current.BoundingRectangle
-            if ($rect.IsEmpty -or [double]::IsInfinity($rect.Width) -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
-            $cName = [string]$cand.Current.Name
-            $cAutoId = [string]$cand.Current.AutomationId
-            $cType = ([string]$cand.Current.ControlType.ProgrammaticName) -replace '^ControlType\\.', ''
-            $cTypeLower = $cType.ToLowerInvariant()
-
-            $ptInside = $hasCoord -and ($x -ge ($rect.Left - 6) -and $x -le ($rect.Right + 6) -and $y -ge ($rect.Top - 6) -and $y -le ($rect.Bottom + 6))
-            $autoIdExact = (-not [string]::IsNullOrWhiteSpace($reqAutoId) -and [string]::Equals($cAutoId, $reqAutoId, [System.StringComparison]::OrdinalIgnoreCase))
-            $nameExact = (-not [string]::IsNullOrWhiteSpace($reqName) -and [string]::Equals($cName, $reqName, [System.StringComparison]::OrdinalIgnoreCase))
-            $nameSub = (-not [string]::IsNullOrWhiteSpace($reqName) -and -not [string]::IsNullOrWhiteSpace($cName) -and $cName.IndexOf($reqName, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
-            if (-not $ptInside -and -not $autoIdExact -and -not $nameExact -and -not $nameSub) { continue }
-
-            $hasPat = $false
-            $tmpPat = $null
-            if ($req.action -in @('click', 'left_click', 'toggle', 'check', 'uncheck')) {
-              if ($cand.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$tmpPat) -or
-                  $cand.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tmpPat) -or
-                  $cand.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$tmpPat) -or
-                  $cand.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$tmpPat)) {
-                $hasPat = $true
-              }
-            } elseif ($req.action -in @('set_value', 'type', 'clear')) {
-              if ($cand.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$tmpPat)) {
-                $hasPat = $true
-              }
-            }
-            if (-not $hasPat) { continue }
-
-            $area = [Math]::Min(250000.0, ($rect.Width * $rect.Height))
-            $cx = $rect.Left + ($rect.Width / 2.0)
-            $cy = $rect.Top + ($rect.Height / 2.0)
-            $dist = if ($hasCoord) { [Math]::Sqrt([Math]::Pow($x - $cx, 2) + [Math]::Pow($y - $cy, 2)) } else { 0.0 }
-
-            $score = 500000.0 - $area - ($dist * 120.0)
-            if ($autoIdExact) { $score += 1500000.0 }
-            if ($ptInside) { $score += 600000.0 }
-            if ($nameExact) { $score += 800000.0 }
-            elseif ($nameSub) { $score += 350000.0 }
-            if (-not [string]::IsNullOrWhiteSpace($reqRole) -and $cTypeLower.IndexOf($reqRole) -ge 0) {
-              $score += 200000.0
-            }
-
-            if ($score -gt $bestElScore) {
-              $bestElScore = $score
-              $bestEl = $cand
-            }
-          } catch {}
-        }
-      }
-
-      if ($null -ne $bestEl) {
-        $elName = [string]$bestEl.Current.Name
-        $elAutoId = [string]$bestEl.Current.AutomationId
-        $elRole = [string]$bestEl.Current.ControlType.ProgrammaticName
-
-        if ($coreHwnd -ne [IntPtr]::Zero -and $req.action -in @('click', 'left_click')) {
-          $calcKeys = [GhostPawWin32BgV5]::TryGetCalcKeySequence($elAutoId, $elName)
-          if ($null -ne $calcKeys -and $calcKeys.Length -gt 0) {
-            if ([GhostPawWin32BgV5]::SendCalcKeysToCoreWindow($coreHwnd, $calcKeys)) {
-              $uiaDone = $true
-              $uiaMethod = "win32-uwp-corewindow-key-passthrough"
-            }
-          }
-        }
-
-        if (-not $uiaDone) {
-          if ($req.action -in @('click', 'left_click', 'toggle', 'check', 'uncheck')) {
-            $pat = $null
-            if ($req.action -in @('toggle', 'check', 'uncheck') -and $bestEl.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) {
-              $pat.Toggle()
-              [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
-              $uiaDone = $true
-              $uiaMethod = "uia-scoped-toggle-passthrough"
-            } elseif ($bestEl.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
-              $pat.Invoke()
-              [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
-              $uiaDone = $true
-              $uiaMethod = "uia-scoped-invoke-passthrough"
-            } elseif ($bestEl.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) {
-              $pat.Toggle()
-              [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
-              $uiaDone = $true
-              $uiaMethod = "uia-scoped-toggle-passthrough"
-            } elseif ($bestEl.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) {
-              $pat.Select()
-              [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
-              $uiaDone = $true
-              $uiaMethod = "uia-scoped-select-passthrough"
-            } elseif ($bestEl.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pat)) {
-              $pat.Expand()
-              [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
-              $uiaDone = $true
-              $uiaMethod = "uia-scoped-expand-passthrough"
-            }
-          } elseif ($req.action -in @('set_value', 'type', 'clear')) {
-            $valPat = $null
-            if ($bestEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat) -and -not $valPat.Current.IsReadOnly) {
-              $txt = if ($req.action -eq 'clear') { "" } else { [string]$req.text }
-              if ($req.clearFirst -eq $false -and $req.action -eq 'type' -and -not [string]::IsNullOrEmpty($valPat.Current.Value)) {
-                $txt = $valPat.Current.Value + $txt
-              }
-              $valPat.SetValue($txt)
-              [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
-              $uiaDone = $true
-              $uiaMethod = "uia-scoped-value-passthrough"
-            }
-          }
-        }
-      }
-    } catch {}
-  }
-
-  # 第二层：深层可交互子句柄 PostMessageW 坐标/按键消息透传（绝不发送 WM_ACTIVATE / SetForegroundWindow）
-  if (-not $uiaDone) {
-    switch ($req.action) {
-      { $_ -in @('click', 'left_click', 'toggle', 'check', 'uncheck') } {
-        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0200, [IntPtr]::Zero, $lParam)
-        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0201, [IntPtr]1, $lParam)
-        Start-Sleep -Milliseconds 18
-        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
-        $uiaMethod = "win32-hwnd-passthrough-lclick"
-      }
-      'double_click' {
-        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0200, [IntPtr]::Zero, $lParam)
-        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0201, [IntPtr]1, $lParam)
-        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
-        Start-Sleep -Milliseconds 20
-        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0203, [IntPtr]1, $lParam)
-        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
-        $uiaMethod = "win32-hwnd-passthrough-dblclick"
-      }
-      'triple_click' {
-        for ($i = 0; $i -lt 3; $i++) {
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0201, [IntPtr]1, $lParam)
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
-          Start-Sleep -Milliseconds 16
-        }
-        $uiaMethod = "win32-hwnd-passthrough-tripleclick"
-      }
-      'right_click' {
-        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0200, [IntPtr]::Zero, $lParam)
-        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0204, [IntPtr]2, $lParam)
-        Start-Sleep -Milliseconds 18
-        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0205, [IntPtr]::Zero, $lParam)
-        $uiaMethod = "win32-hwnd-passthrough-rclick"
-      }
-      { $_ -in @('type', 'set_value', 'clear') } {
-        if ($hasCoord) {
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0200, [IntPtr]::Zero, $lParam)
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0201, [IntPtr]1, $lParam)
-          Start-Sleep -Milliseconds 14
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0202, [IntPtr]::Zero, $lParam)
-          Start-Sleep -Milliseconds 16
-        }
-        if ($req.clearFirst -eq $true -or $req.action -eq 'set_value' -or $req.action -eq 'clear') {
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x00B1, [IntPtr]::Zero, [IntPtr](-1))
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0303, [IntPtr]::Zero, [IntPtr]::Zero)
-        }
-        $txt = if ($req.action -eq 'clear') { "" } else { [string]$req.text }
-        foreach ($ch in $txt.ToCharArray()) {
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0102, [IntPtr][int][char]$ch, [IntPtr]::Zero)
-        }
-        if ($req.pressEnter -eq $true -and $req.action -ne 'clear') {
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0101, [IntPtr]0x0D, [IntPtr]::Zero)
-        }
-        $uiaMethod = "win32-hwnd-passthrough-wmchar"
-      }
-      'scroll' {
-        $amt = if ($null -ne $req.amount) { [int]$req.amount } else { 3 }
-        $dir = if ($null -ne $req.direction) { [string]$req.direction } else { "down" }
-        $delta = if ($dir -eq 'up' -or $dir -eq 'left') { 120 * $amt } else { -120 * $amt }
-        $wParam = [IntPtr](($delta -shl 16) -band 0xFFFF0000)
-        $screenLParam = [GhostPawWin32BgV5]::PackLParam($x, $y)
-        [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x020A, $wParam, $screenLParam)
-        $uiaMethod = "win32-hwnd-passthrough-wheel"
-      }
-      { $_ -in @('key', 'hotkey') } {
-        $rawCombo = ([string]$req.key).Trim().ToLower()
-        if ($rawCombo -in @('alt+tab', 'alt+shift+tab', 'win+tab', 'meta+tab', 'super+tab')) {
-          $actionOk = $false
-          $uiaMethod = "win32-bg-os-hotkey-unsupported"
-          $actionErr = "System-global shell hotkey [$rawCombo] cannot switch OS foreground via background HWND passthrough; pass physicalMouse=true only if explicit foreground switch is authorized."
-          break
-        }
-        if ($coreHwnd -ne [IntPtr]::Zero) {
-          $calcKeySeq = [GhostPawWin32BgV5]::TryGetCalcKeySequence("", $rawCombo)
-          if ($null -ne $calcKeySeq -and $calcKeySeq.Length -gt 0) {
-            [void][GhostPawWin32BgV5]::SendCalcKeysToCoreWindow($coreHwnd, $calcKeySeq)
-            $uiaMethod = "win32-uwp-corewindow-key-passthrough"
-            break
-          }
-        }
-        if ($rawCombo -eq 'ctrl+a' -or $rawCombo -eq 'control+a' -or $rawCombo -eq 'cmd+a') {
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x00B1, [IntPtr]::Zero, [IntPtr](-1))
-          $uiaMethod = "win32-hwnd-passthrough-em-setsel-all"
-        } elseif ($rawCombo -eq 'ctrl+c' -or $rawCombo -eq 'control+c' -or $rawCombo -eq 'cmd+c') {
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0301, [IntPtr]::Zero, [IntPtr]::Zero)
-          $uiaMethod = "win32-hwnd-passthrough-wm-copy"
-        } elseif ($rawCombo -eq 'ctrl+v' -or $rawCombo -eq 'control+v' -or $rawCombo -eq 'cmd+v') {
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0302, [IntPtr]::Zero, [IntPtr]::Zero)
-          $uiaMethod = "win32-hwnd-passthrough-wm-paste"
-        } elseif ($rawCombo -eq 'ctrl+x' -or $rawCombo -eq 'control+x' -or $rawCombo -eq 'cmd+x') {
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0300, [IntPtr]::Zero, [IntPtr]::Zero)
-          $uiaMethod = "win32-hwnd-passthrough-wm-cut"
-        } elseif ($rawCombo -eq 'ctrl+z' -or $rawCombo -eq 'control+z' -or $rawCombo -eq 'cmd+z') {
-          [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0304, [IntPtr]::Zero, [IntPtr]::Zero)
-          $uiaMethod = "win32-hwnd-passthrough-wm-undo"
-        } elseif ($isEditHwnd -and ($rawCombo -eq 'enter' -or $rawCombo -eq 'return')) {
-          [void][GhostPawWin32BgV5]::ReplaceEditText($targetHwnd, "\`r\`n", $false)
-          $uiaMethod = "win32-richedit-em-replacesel-newline"
-        } else {
-          $parts = $rawCombo -split '\\+'
-          $k = $parts[$parts.Length - 1].Trim()
-          $modVks = New-Object System.Collections.Generic.List[int]
-          for ($mi = 0; $mi -lt $parts.Length - 1; $mi++) {
-            $m = $parts[$mi].Trim()
-            if ($m -in @('ctrl', 'control', 'ctl')) { $modVks.Add(0x11) }
-            elseif ($m -in @('alt', 'option')) { $modVks.Add(0x12) }
-            elseif ($m -eq 'shift') { $modVks.Add(0x10) }
-          }
-          $vk = switch ($k) {
-            'enter' { 0x0D }
-            'return' { 0x0D }
-            'escape' { 0x1B }
-            'esc' { 0x1B }
-            'tab' { 0x09 }
-            'backspace' { 0x08 }
-            'delete' { 0x2E }
-            'space' { 0x20 }
-            'up' { 0x26 }
-            'down' { 0x28 }
-            'left' { 0x25 }
-            'right' { 0x27 }
-            'home' { 0x24 }
-            'end' { 0x23 }
-            'pageup' { 0x21 }
-            'pagedown' { 0x22 }
-            'f1' { 0x70 } 'f2' { 0x71 } 'f3' { 0x72 } 'f4' { 0x73 }
-            'f5' { 0x74 } 'f6' { 0x75 } 'f7' { 0x76 } 'f8' { 0x77 }
-            'f9' { 0x78 } 'f10' { 0x79 } 'f11' { 0x7A } 'f12' { 0x7B }
-            default {
-              if ($k.Length -eq 1) { [int][char]$k.ToUpper() } else { 0 }
-            }
-          }
-          if ($vk -gt 0) {
-            $keyTarget = if ($coreHwnd -ne [IntPtr]::Zero) { $coreHwnd } else { $targetHwnd }
-            foreach ($mvk in $modVks) {
-              [void][GhostPawWin32BgV5]::PostMessageW($keyTarget, 0x0100, [IntPtr]$mvk, [IntPtr]1)
-            }
-            [void][GhostPawWin32BgV5]::PostMessageW($keyTarget, 0x0100, [IntPtr]$vk, [IntPtr]1)
-            if ($coreHwnd -eq [IntPtr]::Zero) {
-              [void][GhostPawWin32BgV5]::PostMessageW($keyTarget, 0x0101, [IntPtr]$vk, [IntPtr]::Zero)
-            }
-            for ($mi = $modVks.Count - 1; $mi -ge 0; $mi--) {
-              [void][GhostPawWin32BgV5]::PostMessageW($keyTarget, 0x0101, [IntPtr]$modVks[$mi], [IntPtr]::Zero)
-            }
-          }
-          $uiaMethod = "win32-hwnd-passthrough-key"
-        }
-      }
-    }
-  } elseif (($req.action -eq 'set_value' -or $req.action -eq 'type') -and $req.pressEnter -eq $true -and -not $isEditHwnd) {
-    [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)
-    [void][GhostPawWin32BgV5]::PostMessageW($targetHwnd, 0x0101, [IntPtr]0x0D, [IntPtr]::Zero)
-  }
-
-  # 若经过零闪烁隐形唤醒，留出 48ms 给 Chromium 渲染进程在 visible 状态下消化点击/输入事件后再归位！
-  if ($didGhostWake) {
-    Start-Sleep -Milliseconds 48
-  }
-} finally {
-  if ($null -ne $ghostWakeState -and $ghostWakeState.Active) {
-    [GhostPawWin32BgV5]::EndChromiumGhostWake($ghostWakeState)
-  } else {
-    [GhostPawWin32BgV5]::RestoreForegroundAndZOrder($rootHwnd, $prevFgBeforeAction, $prevAboveBeforeAction, $topNormalBeforeAction)
-  }
-}
-
-Write-Output (ConvertTo-Json -Compress @{
-  ok = ($actionOk -and ($targetHwnd -ne [IntPtr]::Zero -or $uiaDone))
-  method = $uiaMethod
-  windowTitle = $winTitle
-  elementName = $elName
-  elementRole = $elRole
-  automationId = $elAutoId
-  hwnd = $targetHwnd.ToInt64()
-  rootHwnd = $rootHwnd.ToInt64()
-  targetClass = $targetClass
-  ghostWake = $didGhostWake
-  wakeMs = $wakeMsVal
-  clientX = $cpt.X
-  clientY = $cpt.Y
-  error = $actionErr
-})
-`
-  if (win32BgScriptEnsuredVersion !== WIN32_BG_SCRIPT_VERSION || !existsSync(scriptPath)) {
-    if (!existsSync(scriptPath) || readFileSync(scriptPath, 'utf8') !== psScript) {
-      writeFileSync(scriptPath, psScript, 'utf8')
-    }
-    win32BgScriptEnsuredVersion = WIN32_BG_SCRIPT_VERSION
-  }
-  return { scriptPath, dllPath, payloadB64 }
+  const { scriptPath, dllPath, wgcDllPath } = ensureWin32BgV6Assets(getAgentDesktopRootDir())
+  return { scriptPath, dllPath, wgcDllPath, payloadB64 }
 }
 
 function parseWindowsBgOutput(
@@ -3206,28 +1723,7 @@ function parseWindowsBgOutput(
   stderrRaw: string,
   exitStatus: number | null,
 ): WindowsBackgroundPointActionResult {
-  const stdout = (stdoutRaw || '').trim()
-  const lastLine = stdout.split(/\r?\n/).reverse().find(line => line.trim().startsWith('{'))
-  if (lastLine) {
-    const parsed = JSON.parse(lastLine) as Omit<WindowsBackgroundPointActionResult, 'detail'> & { detail?: string }
-    const detail =
-      parsed.detail ||
-      [parsed.method, parsed.elementName || parsed.automationId, parsed.windowTitle, parsed.error]
-        .filter(Boolean)
-        .join(' · ') ||
-      parsed.method
-    return {
-      ...parsed,
-      detail,
-    }
-  }
-  const errText = (stderrRaw || '').trim() || stdout || `exit=${exitStatus}`
-  return {
-    ok: false,
-    method: 'powershell-parse-failed',
-    detail: errText,
-    error: errText,
-  }
+  return parseWin32BgOutput(stdoutRaw, stderrRaw, exitStatus)
 }
 
 export function executeMacosBackgroundPointAction(
@@ -3363,17 +1859,7 @@ export function executeWindowsBackgroundPointAction(
     return { ok: false, method: 'unsupported-os', detail: 'only supported on win32/darwin', error: 'only supported on win32/darwin' }
   }
   try {
-    const { scriptPath, dllPath, payloadB64 } = prepareWindowsBgInvocation(options)
-    const res = spawnSync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, payloadB64, dllPath],
-      {
-        encoding: 'utf8',
-        timeout: 12000,
-        windowsHide: true,
-      },
-    )
-    return parseWindowsBgOutput(res.stdout || '', res.stderr || '', res.status)
+    return executeWin32BgOneShotSync(getAgentDesktopRootDir(), options)
   } catch (err) {
     const errText = err instanceof Error ? err.message : String(err)
     return {
@@ -3395,66 +1881,12 @@ export async function executeWindowsBackgroundPointActionAsync(
     return { ok: false, method: 'unsupported-os', detail: 'only supported on win32/darwin', error: 'only supported on win32/darwin' }
   }
   try {
-    const { scriptPath, dllPath, payloadB64 } = prepareWindowsBgInvocation(options)
-    return await new Promise<WindowsBackgroundPointActionResult>(resolve => {
-      const child = spawn(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, payloadB64, dllPath],
-        {
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
-        },
-      )
-      const outChunks: Buffer[] = []
-      const errChunks: Buffer[] = []
-      let settled = false
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true
-          try {
-            child.kill('SIGKILL')
-          } catch {}
-          resolve({
-            ok: false,
-            method: 'powershell-timeout',
-            detail: 'background powershell timed out after 15000ms',
-            error: 'timeout',
-          })
-        }
-      }, 15000)
-      child.stdout?.on('data', (chunk: Buffer) => outChunks.push(chunk))
-      child.stderr?.on('data', (chunk: Buffer) => errChunks.push(chunk))
-      child.on('error', err => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        const errText = err instanceof Error ? err.message : String(err)
-        resolve({
-          ok: false,
-          method: 'powershell-spawn-error',
-          detail: errText,
-          error: errText,
-        })
-      })
-      child.on('close', code => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        try {
-          const stdout = Buffer.concat(outChunks).toString('utf8')
-          const stderr = Buffer.concat(errChunks).toString('utf8')
-          resolve(parseWindowsBgOutput(stdout, stderr, code))
-        } catch (err) {
-          const errText = err instanceof Error ? err.message : String(err)
-          resolve({
-            ok: false,
-            method: 'powershell-exception',
-            detail: errText,
-            error: errText,
-          })
-        }
-      })
-    })
+    // hold_chromium_wake blocks stdin in parallel while UIA snapshot runs, so it stays a dedicated one-shot worker;
+    // all regular background actions reuse the warm persistent Win32BgDaemon (~5-20ms warm latency).
+    if (options.action === 'hold_chromium_wake') {
+      return await executeWin32BgOneShotAsync(getAgentDesktopRootDir(), options)
+    }
+    return await getSharedWin32BgDaemon(getAgentDesktopRootDir).send(options)
   } catch (err) {
     const errText = err instanceof Error ? err.message : String(err)
     return {
@@ -3515,7 +1947,7 @@ export async function withWindowsOccludedChromiumWake<T>(
   let woke = false
   try {
     const holdTimeoutMs = Math.max(2000, Math.min(25000, options.holdTimeoutMs ?? 12000))
-    const { scriptPath, dllPath, payloadB64 } = prepareWindowsBgInvocation({
+    const { scriptPath, dllPath, wgcDllPath, payloadB64 } = prepareWindowsBgInvocation({
       action: 'hold_chromium_wake',
       windowHandle: options.windowHandle,
       app: options.app,
@@ -3524,7 +1956,22 @@ export async function withWindowsOccludedChromiumWake<T>(
     })
     child = spawn(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, payloadB64, dllPath],
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        scriptPath,
+        '-PayloadB64',
+        payloadB64,
+        '-DllCachePath',
+        dllPath,
+        '-Mode',
+        'oneshot',
+        '-WgcDllCachePath',
+        wgcDllPath,
+      ],
       {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
@@ -3841,6 +2288,11 @@ export type AgentDesktopAction =
   | 'scroll'
   | 'scroll_to'
   | 'press'
+  | 'key_down'
+  | 'key_up'
+  | 'mouse_down'
+  | 'mouse_up'
+  | 'release_held_inputs'
   | 'launch'
   | 'close_app'
   | 'focus_window'
@@ -3933,6 +2385,17 @@ export interface AgentDesktopToolArgs {
   readonly requestPermission?: boolean
   /** 是否强制关闭应用或强制发送快捷键 */
   readonly force?: boolean
+  /** click / right_click 可选长按时长（毫秒，用于触发长按菜单/拖拽前按压） */
+  readonly holdMs?: number
+  /** mouse_down / mouse_up 目标鼠标键（left|right|middle，默认 left） */
+  readonly mouseButton?: HeldMouseButton
+  /** snapshot 时是否与该窗口上一次快照做增量差分（+ 新增 / ~ 变更 / - 移除，变化 >=85% 自动回退全量树） */
+  readonly showDiff?: boolean
+  /**
+   * 可选共享资源避让开关（默认 false！纯后台窗口透传绝不等待或礼让用户前台鼠标/键盘；
+   * 仅在显式操作全局剪贴板或前台物理动作需要避让用户输入时设为 true）。
+   */
+  readonly requireInputGap?: boolean
 }
 
 export interface AgentDesktopToolResult {
@@ -3944,6 +2407,8 @@ export interface AgentDesktopToolResult {
   readonly starCursorActive: boolean
   readonly chatBubbleText?: string
   readonly summary: string
+  readonly activityNotice?: string
+  readonly heldInputsReminder?: string
   readonly data?: Record<string, unknown>
   readonly error?: {
     readonly code?: string
@@ -4314,6 +2779,16 @@ export function buildActionChatBubbleText(
       return `Agent-Desktop · 正在滚动${targetName || appLabel}`
     case 'press':
       return `Agent-Desktop · 正在按键 [${args.key || args.text || ''}]`
+    case 'key_down':
+      return `Agent-Desktop · 正在按住按键 [${args.key || args.text || ''}]`
+    case 'key_up':
+      return `Agent-Desktop · 正在松开按键 [${args.key || args.text || ''}]`
+    case 'mouse_down':
+      return `Agent-Desktop · 正在按住鼠标 (${args.mouseButton || 'left'})${targetName}`
+    case 'mouse_up':
+      return `Agent-Desktop · 正在松开鼠标 (${args.mouseButton || 'left'})${targetName}`
+    case 'release_held_inputs':
+      return `Agent-Desktop · 正在释放全部按住的键鼠`
     case 'launch':
       return `Agent-Desktop · 正在启动${appLabel}`
     case 'close_app':
@@ -4852,6 +3327,214 @@ export async function executeAgentDesktopAction(
     })
   }
 
+  const monitorAgentId = effectiveAgentId || 'default'
+  const resolveMonitorWindowKey = (hwndOverride?: number): string | undefined => {
+    const h = hwndOverride && hwndOverride > 0 ? hwndOverride : finalTargetHwnd
+    if (h && h > 0) return `hwnd:${h}`
+    if (effectiveWindowId?.trim()) return `win:${effectiveWindowId.trim().toLowerCase()}`
+    if (effectiveApp?.trim()) return `app:${effectiveApp.trim().toLowerCase()}`
+    return undefined
+  }
+  const dispatchHeldInputRelease: HeldInputReleaseDispatcher = async record => {
+    if (process.platform === 'win32' || process.platform === 'darwin') {
+      const r = await executeWindowsBackgroundPointActionAsync({
+        action: record.kind === 'key' ? 'key_up' : 'mouse_up',
+        key: record.kind === 'key' ? record.token : undefined,
+        mouseButton: record.kind === 'mouse' ? (record.token as HeldMouseButton) : undefined,
+        windowHandle: record.windowHandle,
+        app: record.app,
+      })
+      return { ok: r.ok, error: r.error }
+    }
+    return { ok: true }
+  }
+  const getHeldReminder = (): string | undefined => {
+    const held = globalHeldInputTracker.listHeld({
+      sessionId: sessionState.sessionId,
+      agentId: monitorAgentId,
+    })
+    return formatHeldInputsReminder(held)
+  }
+  const recordBgWindowActivity = (
+    bgRes: WindowsBackgroundPointActionResult,
+    isMutation: boolean,
+  ): string | undefined => {
+    const wKey = resolveMonitorWindowKey(bgRes.rootHwnd || bgRes.hwnd)
+    if (!wKey) return undefined
+    globalWindowActivityMonitor.recordAgentTouch(
+      {
+        windowKey: wKey,
+        agentId: monitorAgentId,
+        title: bgRes.windowTitle,
+        geometrySig: bgRes.geometrySig,
+        externalDetected: bgRes.externalActivityDetected,
+        externalSource: bgRes.externalActivityDetected ? 'user' : undefined,
+        externalDetail: bgRes.externalActivityDetail,
+      },
+      { isMutation },
+    )
+    return globalWindowActivityMonitor.consumeNotice(monitorAgentId, wKey)?.notice
+  }
+
+  // 1.5 Held-input primitives: key_down / key_up / mouse_down / mouse_up / release_held_inputs (LIFO reverse-order auto-release)
+  if (action === 'release_held_inputs') {
+    const trackerRelease = await globalHeldInputTracker.releaseAll(
+      {
+        sessionId: sessionState.sessionId,
+        agentId: effectiveAgentId,
+        windowHandle: finalTargetHwnd,
+      },
+      dispatchHeldInputRelease,
+    )
+    let nativeReleased = 0
+    if (process.platform === 'win32') {
+      const nativeRes = await executeWindowsBackgroundPointActionAsync({
+        action: 'release_held_inputs',
+        windowHandle: finalTargetHwnd,
+      })
+      nativeReleased = nativeRes.releasedCount ?? 0
+    }
+    const totalReleased = Math.max(trackerRelease.releasedCount, nativeReleased)
+    return sanitizeLosslessJson({
+      ok: trackerRelease.failedCount === 0,
+      action,
+      sessionId: sessionState.sessionId,
+      snapshotId: agentState.lastSnapshotId || sessionState.lastSnapshotId,
+      deliveryMode,
+      starCursorActive: false,
+      summary: `✅ [agent_desktop:release_held_inputs] 已按 LIFO 逆序释放 ${totalReleased} 个按住的键鼠输入（剩余 ${trackerRelease.remainingCount} 个）`,
+      data: {
+        released_count: totalReleased,
+        tracker_released_count: trackerRelease.releasedCount,
+        native_released_count: nativeReleased,
+        failed_count: trackerRelease.failedCount,
+        remaining_count: trackerRelease.remainingCount,
+        released: trackerRelease.released.map(r => `${r.kind}:${r.token}`),
+        ...(trackerRelease.errors.length > 0 ? { errors: trackerRelease.errors } : {}),
+      },
+    })
+  }
+
+  if (action === 'key_down' || action === 'key_up' || action === 'mouse_down' || action === 'mouse_up') {
+    const isKeyAction = action === 'key_down' || action === 'key_up'
+    const isDownAction = action === 'key_down' || action === 'mouse_down'
+    const token = isKeyAction
+      ? String(args.key ?? args.text ?? '').trim().toLowerCase()
+      : (args.mouseButton ?? 'left')
+    if (isKeyAction && !token) {
+      throw new Error(`${action} 动作必须提供 key 参数（如 "shift", "ctrl", "alt", "space"）`)
+    }
+    if (process.platform !== 'win32') {
+      // Cross-platform fallback tracking for non-Windows hosts
+      if (isDownAction) {
+        globalHeldInputTracker.recordDown({
+          kind: isKeyAction ? 'key' : 'mouse',
+          token,
+          sessionId: sessionState.sessionId,
+          agentId: monitorAgentId,
+          windowHandle: finalTargetHwnd,
+          app: effectiveApp,
+          deliveryMode: isHeaded ? 'headed' : 'background',
+        })
+      } else {
+        globalHeldInputTracker.recordUp({
+          kind: isKeyAction ? 'key' : 'mouse',
+          token,
+          sessionId: sessionState.sessionId,
+          agentId: monitorAgentId,
+          windowHandle: finalTargetHwnd,
+        })
+      }
+      const reminder = getHeldReminder()
+      return sanitizeLosslessJson({
+        ok: true,
+        action,
+        sessionId: sessionState.sessionId,
+        snapshotId: agentState.lastSnapshotId || sessionState.lastSnapshotId,
+        deliveryMode,
+        starCursorActive: false,
+        ...(reminder ? { heldInputsReminder: reminder } : {}),
+        summary: `✅ [agent_desktop:${action}] 已记录 ${isKeyAction ? `按键 [${token}]` : `鼠标键 [${token}]`} 状态 (${process.platform})${reminder ? `\n${reminder}` : ''}`,
+        data: {
+          kind: isKeyAction ? 'key' : 'mouse',
+          token,
+          platform: process.platform,
+          held_count: globalHeldInputTracker.listHeld({ sessionId: sessionState.sessionId, agentId: monitorAgentId }).length,
+        },
+      })
+    }
+
+    const bgHold = await executeWindowsBackgroundPointActionAsync({
+      action,
+      key: isKeyAction ? token : undefined,
+      mouseButton: !isKeyAction ? (token as HeldMouseButton) : undefined,
+      x: targetCursorX,
+      y: targetCursorY,
+      hasExplicitCoord: typeof targetCursorX === 'number' && typeof targetCursorY === 'number',
+      app: effectiveApp,
+      windowHandle: finalTargetHwnd,
+      requireInputGap: args.requireInputGap === true,
+    })
+    const activityNotice = recordBgWindowActivity(bgHold, true)
+    const resolvedRoot = bgHold.rootHwnd && bgHold.rootHwnd > 0 ? bgHold.rootHwnd : finalTargetHwnd
+    if (bgHold.ok) {
+      if (isDownAction) {
+        globalHeldInputTracker.recordDown({
+          kind: isKeyAction ? 'key' : 'mouse',
+          token,
+          sessionId: sessionState.sessionId,
+          agentId: monitorAgentId,
+          windowHandle: resolvedRoot,
+          app: effectiveApp,
+          deliveryMode: isHeaded ? 'headed' : 'background',
+        })
+      } else {
+        globalHeldInputTracker.recordUp({
+          kind: isKeyAction ? 'key' : 'mouse',
+          token,
+          sessionId: sessionState.sessionId,
+          agentId: monitorAgentId,
+          windowHandle: resolvedRoot,
+        })
+      }
+    } else if (globalHeldInputTracker.hasHeld({ sessionId: sessionState.sessionId, agentId: monitorAgentId })) {
+      await globalHeldInputTracker.releaseAll(
+        { sessionId: sessionState.sessionId, agentId: monitorAgentId },
+        dispatchHeldInputRelease,
+      )
+    }
+    const reminder = getHeldReminder()
+    const summaryParts = [
+      bgHold.ok
+        ? `✅ [agent_desktop:${action}] 已在后台透传 ${isKeyAction ? `按键 [${token}]` : `鼠标 [${token}]`} (${bgHold.detail})`
+        : `❌ [agent_desktop:${action}] 后台透传失败 (${bgHold.detail})`,
+    ]
+    if (activityNotice) summaryParts.push(activityNotice)
+    if (reminder) summaryParts.push(reminder)
+    return sanitizeLosslessJson({
+      ok: bgHold.ok,
+      action,
+      sessionId: sessionState.sessionId,
+      snapshotId: agentState.lastSnapshotId || sessionState.lastSnapshotId,
+      deliveryMode,
+      starCursorActive: Boolean(bgHold.ok && chatBubbleText && typeof targetCursorX === 'number'),
+      chatBubbleText,
+      ...(activityNotice ? { activityNotice } : {}),
+      ...(reminder ? { heldInputsReminder: reminder } : {}),
+      summary: summaryParts.join('\n'),
+      data: {
+        kind: isKeyAction ? 'key' : 'mouse',
+        token,
+        method: bgHold.method,
+        detail: bgHold.detail,
+        hwnd: bgHold.hwnd,
+        ...(bgHold.rootHwnd !== undefined ? { root_hwnd: bgHold.rootHwnd } : {}),
+        held_count: bgHold.heldCount ?? globalHeldInputTracker.listHeld({ sessionId: sessionState.sessionId, agentId: monitorAgentId }).length,
+      },
+      ...(!bgHold.ok && bgHold.error ? { error: { code: bgHold.method, message: bgHold.error } } : {}),
+    })
+  }
+
   // Windows / macOS 下后台无感调整窗口位置与大小（绝不改变窗口层级或抢占焦点）
   if (
     (process.platform === 'win32' || process.platform === 'darwin') &&
@@ -5007,6 +3690,8 @@ export async function executeAgentDesktopAction(
       clearFirst: action === 'set_value' || action === 'clear',
       direction: args.direction,
       amount: args.amount,
+      holdMs: args.holdMs,
+      requireInputGap: args.requireInputGap === true,
       app: effectiveApp,
       windowHandle: finalTargetHwnd,
       elementName: refMeta?.name || args.name,
@@ -5014,6 +3699,8 @@ export async function executeAgentDesktopAction(
       automationId: refMeta?.automationId,
     })
     if (bgRes.ok) {
+      const activityNotice = recordBgWindowActivity(bgRes, true)
+      const reminder = getHeldReminder()
       const resolvedX = typeof targetCursorX === 'number' ? targetCursorX : bgRes.screenX
       const resolvedY = typeof targetCursorY === 'number' ? targetCursorY : bgRes.screenY
       if (
@@ -5032,6 +3719,11 @@ export async function executeAgentDesktopAction(
           agentId: cursorAgentId,
         })
       }
+      const summaryLines = [
+        `✅ [agent_desktop:${action}] (${process.platform === 'darwin' ? 'macOS' : 'Windows'} 后台遮挡透传 ${qualifiedRef || `@(${resolvedX ?? 'N/A'},${resolvedY ?? 'N/A'})`} + ✨琉璃小鼠标气泡) 执行成功 [${bgRes.method}: ${bgRes.detail}${bgRes.ghostWake ? ` · 零闪烁唤醒全遮挡Chromium(${bgRes.wakeMs ?? 0}ms)` : ''}]`,
+      ]
+      if (activityNotice) summaryLines.push(activityNotice)
+      if (reminder) summaryLines.push(reminder)
       return sanitizeLosslessJson({
         ok: true,
         action,
@@ -5040,7 +3732,9 @@ export async function executeAgentDesktopAction(
         deliveryMode,
         starCursorActive: Boolean(chatBubbleText && typeof resolvedX === 'number'),
         chatBubbleText,
-        summary: `✅ [agent_desktop:${action}] (${process.platform === 'darwin' ? 'macOS' : 'Windows'} 后台遮挡透传 ${qualifiedRef || `@(${resolvedX ?? 'N/A'},${resolvedY ?? 'N/A'})`} + ✨琉璃小鼠标气泡) 执行成功 [${bgRes.method}: ${bgRes.detail}${bgRes.ghostWake ? ` · 零闪烁唤醒全遮挡Chromium(${bgRes.wakeMs ?? 0}ms)` : ''}]`,
+        ...(activityNotice ? { activityNotice } : {}),
+        ...(reminder ? { heldInputsReminder: reminder } : {}),
+        summary: summaryLines.join('\n'),
         data: {
           ...(qualifiedRef ? { ref: qualifiedRef } : {}),
           ...(typeof resolvedX === 'number' ? { x: resolvedX } : {}),
@@ -5056,6 +3750,10 @@ export async function executeAgentDesktopAction(
           ...(typeof bgRes.wakeMs === 'number' ? { wake_ms: bgRes.wakeMs } : {}),
           ...(typeof bgRes.clientX === 'number' ? { client_x: bgRes.clientX } : {}),
           ...(typeof bgRes.clientY === 'number' ? { client_y: bgRes.clientY } : {}),
+          ...(typeof bgRes.elapsedMs === 'number' ? { elapsed_ms: bgRes.elapsedMs } : {}),
+          ...(typeof bgRes.inputGapWaitedMs === 'number' && bgRes.inputGapWaitedMs > 0
+            ? { input_gap_waited_ms: bgRes.inputGapWaitedMs }
+            : {}),
           window_title: bgRes.windowTitle,
           element_name: bgRes.elementName || refMeta?.name,
           element_role: bgRes.elementRole || refMeta?.role,
@@ -5065,20 +3763,10 @@ export async function executeAgentDesktopAction(
     }
   }
 
-  // 2. 窗口/屏幕无感截图（返回多模态图片附件）
+  // 2. 窗口/屏幕无感截图（Windows 目标窗口优先使用 WGC D3D11 + PrintWindow(PW_RENDERFULLCONTENT) + 黑帧自动幽灵唤醒，返回多模态图片附件）
   if (action === 'screenshot') {
     const shotPath = join(tmpdir(), `ghostpaw-shot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`)
-    const cliArgs = [...buildGlobalCliOptions(sessionState.sessionId, { ...args, agentId: effectiveAgentId }), 'screenshot']
-    if (effectiveWindowId) {
-      cliArgs.push('--window-id', effectiveWindowId)
-    } else if (effectiveApp) {
-      cliArgs.push('--app', effectiveApp)
-    }
-    cliArgs.push(shotPath)
-    const res = await runAgentDesktopCli(cliArgs, { sessionId: sessionState.sessionId, agentId: effectiveAgentId })
-    if (res.envelope?.ok && existsSync(shotPath)) {
-      const pngBytes = readFileSync(shotPath)
-      let imageRef: ComputerImageAttachmentRef | undefined
+    const saveAttachmentIfPossible = async (pngBytes: Uint8Array): Promise<ComputerImageAttachmentRef | undefined> => {
       try {
         const anyCtx = ctx as unknown as {
           get?(name: string): {
@@ -5093,10 +3781,82 @@ export async function executeAgentDesktopAction(
             name: 'agent-desktop-window.png',
           })
           if (saved && typeof saved.attachmentId === 'string') {
-            imageRef = saved
+            return saved
           }
         }
       } catch {}
+      return undefined
+    }
+
+    if (process.platform === 'win32' && !isHeaded && (finalTargetHwnd || effectiveApp)) {
+      const capRes = await executeWindowsBackgroundPointActionAsync({
+        action: 'capture_window',
+        windowHandle: finalTargetHwnd,
+        app: effectiveApp,
+        outputPath: shotPath,
+        preferWgc: true,
+        captureTimeoutMs: args.timeoutMs ? Math.min(5000, Math.max(400, args.timeoutMs)) : 1200,
+      })
+      if (capRes.ok && existsSync(shotPath)) {
+        const activityNotice = recordBgWindowActivity(capRes, false)
+        const reminder = getHeldReminder()
+        const pngBytes = readFileSync(shotPath)
+        const imageRef = await saveAttachmentIfPossible(pngBytes)
+        const summaryLines = [
+          `📸 已完成无感窗口截图 (${capRes.windowTitle || effectiveApp || effectiveWindowId || '目标窗口'}, method=${capRes.method}${capRes.width && capRes.height ? `, ${capRes.width}x${capRes.height}` : ''}${capRes.ghostWake ? `, 零闪烁唤醒(${capRes.wakeMs ?? 0}ms)` : ''}) -> ${shotPath}`,
+        ]
+        if (activityNotice) summaryLines.push(activityNotice)
+        if (reminder) summaryLines.push(reminder)
+        return sanitizeLosslessJson({
+          ok: true,
+          action,
+          sessionId: sessionState.sessionId,
+          snapshotId: agentState.lastSnapshotId || sessionState.lastSnapshotId,
+          deliveryMode,
+          starCursorActive: false,
+          ...(activityNotice ? { activityNotice } : {}),
+          ...(reminder ? { heldInputsReminder: reminder } : {}),
+          summary: summaryLines.join('\n'),
+          data: {
+            method: capRes.method,
+            window_title: capRes.windowTitle,
+            hwnd: capRes.hwnd,
+            root_hwnd: capRes.rootHwnd,
+            width: capRes.width,
+            height: capRes.height,
+            black_frame_detected: capRes.blackFrameDetected ?? false,
+            ghost_wake: capRes.ghostWake ?? false,
+            ...(capRes.wgcFallbackReason ? { wgc_fallback_reason: capRes.wgcFallbackReason } : {}),
+            ...(typeof capRes.elapsedMs === 'number' ? { elapsed_ms: capRes.elapsedMs } : {}),
+            path: shotPath,
+          },
+          screenshotPath: shotPath,
+          ...(imageRef ? { imageAttachment: imageRef } : {}),
+        })
+      }
+    }
+
+    const cliArgs = [...buildGlobalCliOptions(sessionState.sessionId, { ...args, agentId: effectiveAgentId }), 'screenshot']
+    if (effectiveWindowId) {
+      cliArgs.push('--window-id', effectiveWindowId)
+    } else if (effectiveApp) {
+      cliArgs.push('--app', effectiveApp)
+    }
+    cliArgs.push(shotPath)
+    const res = await runAgentDesktopCli(cliArgs, { sessionId: sessionState.sessionId, agentId: effectiveAgentId })
+    if (res.envelope?.ok && existsSync(shotPath)) {
+      const pngBytes = readFileSync(shotPath)
+      const imageRef = await saveAttachmentIfPossible(pngBytes)
+      const wKey = resolveMonitorWindowKey()
+      let activityNotice: string | undefined
+      if (wKey) {
+        globalWindowActivityMonitor.recordAgentTouch({ windowKey: wKey, agentId: monitorAgentId }, { isMutation: false })
+        activityNotice = globalWindowActivityMonitor.consumeNotice(monitorAgentId, wKey)?.notice
+      }
+      const reminder = getHeldReminder()
+      const summaryLines = [`📸 已完成无感窗口截图 (${effectiveApp || effectiveWindowId || '当前屏幕'}) -> ${shotPath}`]
+      if (activityNotice) summaryLines.push(activityNotice)
+      if (reminder) summaryLines.push(reminder)
       return sanitizeLosslessJson({
         ok: true,
         action,
@@ -5104,7 +3864,9 @@ export async function executeAgentDesktopAction(
         snapshotId: agentState.lastSnapshotId || sessionState.lastSnapshotId,
         deliveryMode,
         starCursorActive: false,
-        summary: `📸 已完成无感窗口截图 (${effectiveApp || effectiveWindowId || '当前屏幕'}) -> ${shotPath}`,
+        ...(activityNotice ? { activityNotice } : {}),
+        ...(reminder ? { heldInputsReminder: reminder } : {}),
+        summary: summaryLines.join('\n'),
         data: normalizeEnvelopeData(action, res.envelope.data),
         screenshotPath: shotPath,
         ...(imageRef ? { imageAttachment: imageRef } : {}),
@@ -5294,7 +4056,17 @@ export async function executeAgentDesktopAction(
           hasExplicitCoord: typeof targetCursorX === 'number' && typeof targetCursorY === 'number',
           app: effectiveApp,
           windowHandle: finalTargetHwnd,
+          requireInputGap: args.requireInputGap === true,
         })
+        const activityNotice = recordBgWindowActivity(bgKey, true)
+        const reminder = getHeldReminder()
+        const keySummaryLines = [
+          bgKey.ok
+            ? `✅ [agent_desktop:press] 已在后台向目标窗口透传投递按键 [${combo}] (${bgKey.detail}${bgKey.ghostWake ? ` · 零闪烁唤醒全遮挡Chromium(${bgKey.wakeMs ?? 0}ms)` : ''})`
+            : `❌ [agent_desktop:press] 后台透传按键 [${combo}] 失败 (${bgKey.detail})`,
+        ]
+        if (activityNotice) keySummaryLines.push(activityNotice)
+        if (reminder) keySummaryLines.push(reminder)
         return sanitizeLosslessJson({
           ok: bgKey.ok,
           action,
@@ -5303,9 +4075,9 @@ export async function executeAgentDesktopAction(
           deliveryMode,
           starCursorActive: Boolean(bgKey.ok && chatBubbleText && typeof targetCursorX === 'number'),
           chatBubbleText,
-          summary: bgKey.ok
-            ? `✅ [agent_desktop:press] 已在后台向目标窗口透传投递按键 [${combo}] (${bgKey.detail}${bgKey.ghostWake ? ` · 零闪烁唤醒全遮挡Chromium(${bgKey.wakeMs ?? 0}ms)` : ''})`
-            : `❌ [agent_desktop:press] 后台透传按键 [${combo}] 失败 (${bgKey.detail})`,
+          ...(activityNotice ? { activityNotice } : {}),
+          ...(reminder ? { heldInputsReminder: reminder } : {}),
+          summary: keySummaryLines.join('\n'),
           data: {
             key: combo,
             method: bgKey.method,
@@ -5313,6 +4085,7 @@ export async function executeAgentDesktopAction(
             hwnd: bgKey.hwnd,
             ...(bgKey.targetClass ? { target_class: bgKey.targetClass } : {}),
             ...(bgKey.ghostWake !== undefined ? { ghost_wake: bgKey.ghostWake } : {}),
+            ...(typeof bgKey.elapsedMs === 'number' ? { elapsed_ms: bgKey.elapsedMs } : {}),
           },
           ...(!bgKey.ok && bgKey.error ? { error: { code: bgKey.method, message: bgKey.error } } : {}),
         })
@@ -5596,6 +4369,12 @@ export async function executeAgentDesktopAction(
   }
 
   if (!res.envelope?.ok) {
+    if (globalHeldInputTracker.hasHeld({ sessionId: sessionState.sessionId, agentId: monitorAgentId })) {
+      await globalHeldInputTracker.releaseAll(
+        { sessionId: sessionState.sessionId, agentId: monitorAgentId },
+        dispatchHeldInputRelease,
+      )
+    }
     return formatCliFailure(action, sessionState, deliveryMode, res)
   }
 
@@ -5640,6 +4419,7 @@ export async function executeAgentDesktopAction(
   }
 
   let summary = `✅ [agent_desktop:${action}] (${deliveryMode === 'headless-semantic-star-cursor' ? '后台无头无感 + ✨琉璃小鼠标气泡' : '前台模式'}) 执行成功`
+  let finalActivityNotice: string | undefined
   if (action === 'list_windows') {
     const rawWins = Array.isArray(data.windows)
       ? (data.windows as ReadonlyArray<Record<string, unknown>>)
@@ -5700,16 +4480,70 @@ export async function executeAgentDesktopAction(
       sessionState.snapshotOwnerMap,
     )
     persistSessionState('default', sessionState)
+    const wKey = resolveMonitorWindowKey() || 'default'
+    globalWindowActivityMonitor.recordAgentTouch({ windowKey: wKey, agentId: monitorAgentId }, { isMutation: false })
+    finalActivityNotice = globalWindowActivityMonitor.consumeNotice(monitorAgentId, wKey)?.notice
+
     const snapId = activeSnapId ? `@${activeSnapId}` : ''
-    summary = [
-      `${summary} | 快照标识: ${snapId || 'N/A'} | 节点数: ${stats.totalNodes}`,
-      ...(stats.interactivePreview.length > 0
-        ? [`可交互引用预览 (前 ${stats.interactivePreview.length} 项):`, ...stats.interactivePreview.map(item => `  - ${item}`)]
-        : []),
-    ].join('\n')
+    if (action === 'snapshot') {
+      const diffRes = globalSnapshotDiffTracker.observeAndDiff(
+        monitorAgentId,
+        wKey,
+        activeSnapId || 'snap',
+        stats.interactivePreview,
+        args.showDiff === true,
+      )
+      if (args.showDiff === true && diffRes.isDiff) {
+        data = {
+          ...data,
+          diff: {
+            is_diff: true,
+            added: diffRes.addedCount,
+            updated: diffRes.updatedCount,
+            removed: diffRes.removedCount,
+            unchanged: diffRes.unchangedCount,
+            lines: diffRes.lines,
+          },
+        }
+        summary = [
+          `${summary} | 快照标识: ${snapId || 'N/A'} | 节点数: ${stats.totalNodes} | 增量差分: +${diffRes.addedCount} ~${diffRes.updatedCount} -${diffRes.removedCount} (未变 ${diffRes.unchangedCount})`,
+          diffRes.diffText,
+        ].join('\n')
+      } else {
+        const fallbackBanner =
+          args.showDiff === true && diffRes.fallbackReason === 'diff-too-large'
+            ? 'Diff too large. Showing the current tree instead.'
+            : undefined
+        summary = [
+          `${summary} | 快照标识: ${snapId || 'N/A'} | 节点数: ${stats.totalNodes}`,
+          ...(fallbackBanner ? [fallbackBanner] : []),
+          ...(stats.interactivePreview.length > 0
+            ? [`可交互引用预览 (前 ${stats.interactivePreview.length} 项):`, ...stats.interactivePreview.map(item => `  - ${item}`)]
+            : []),
+        ].join('\n')
+      }
+    } else {
+      summary = [
+        `${summary} | 快照标识: ${snapId || 'N/A'} | 节点数: ${stats.totalNodes}`,
+        ...(stats.interactivePreview.length > 0
+          ? [`可交互引用预览 (前 ${stats.interactivePreview.length} 项):`, ...stats.interactivePreview.map(item => `  - ${item}`)]
+          : []),
+      ].join('\n')
+    }
   } else if (qualifiedRef) {
+    const wKey = resolveMonitorWindowKey()
+    if (wKey) {
+      const isMut =
+        action !== 'get' && action !== 'is' && action !== 'wait' && action !== 'status' && action !== 'permissions'
+      globalWindowActivityMonitor.recordAgentTouch({ windowKey: wKey, agentId: monitorAgentId }, { isMutation: isMut })
+      finalActivityNotice = globalWindowActivityMonitor.consumeNotice(monitorAgentId, wKey)?.notice
+    }
     summary += ` | 目标引用: ${qualifiedRef}${chatBubbleText ? ` | 气泡: "${chatBubbleText}"` : ''}`
   }
+
+  const finalHeldReminder = getHeldReminder()
+  if (finalActivityNotice) summary += `\n${finalActivityNotice}`
+  if (finalHeldReminder) summary += `\n${finalHeldReminder}`
 
   return sanitizeLosslessJson({
     ok: true,
@@ -5719,6 +4553,8 @@ export async function executeAgentDesktopAction(
     deliveryMode,
     starCursorActive: Boolean(chatBubbleText && (typeof targetCursorX === 'number' || returnedBounds)),
     chatBubbleText,
+    ...(finalActivityNotice ? { activityNotice: finalActivityNotice } : {}),
+    ...(finalHeldReminder ? { heldInputsReminder: finalHeldReminder } : {}),
     summary,
     data,
   })
@@ -5778,6 +4614,10 @@ function unregisterToolSafely(ctx: Context, toolName: string): void {
   matchWindowsAppCandidate,
   presentDesktopActionCursor,
   sanitizeLosslessJson,
+  shutdownWindowsBgDaemon,
+  globalHeldInputTracker,
+  globalWindowActivityMonitor,
+  globalSnapshotDiffTracker,
 }
 
 /**
@@ -5830,6 +4670,11 @@ export function applyAgentDesktopTool(ctx: Context): void {
             'scroll',
             'scroll_to',
             'press',
+            'key_down',
+            'key_up',
+            'mouse_down',
+            'mouse_up',
+            'release_held_inputs',
             'launch',
             'close_app',
             'focus_window',
@@ -5993,6 +4838,23 @@ export function applyAgentDesktopTool(ctx: Context): void {
           type: 'boolean',
           description: 'close_app 或 press 时是否强制执行',
         },
+        holdMs: {
+          type: 'number',
+          description: 'click / right_click 可选长按持续时长（毫秒）',
+        },
+        mouseButton: {
+          type: 'string',
+          enum: ['left', 'right', 'middle'],
+          description: 'mouse_down / mouse_up 的鼠标按键（默认 left）',
+        },
+        showDiff: {
+          type: 'boolean',
+          description: 'snapshot 时是否返回相对同一窗口上次快照的增量差分（+ 新增 / ~ 变更 / - 移除；变更 >=85% 自动回退完整树）',
+        },
+        requireInputGap: {
+          type: 'boolean',
+          description: '可选共享资源避让开关（默认 false，后台透传绝不等待或礼让用户前台鼠标/键盘；仅操作全局剪贴板或前台动作需要避让用户输入时开启）',
+        },
       },
       required: ['action'],
       additionalProperties: false,
@@ -6009,6 +4871,8 @@ export function applyAgentDesktopTool(ctx: Context): void {
           starCursorActive: { type: 'boolean' },
           chatBubbleText: { type: 'string' },
           summary: { type: 'string' },
+          activityNotice: { type: 'string' },
+          heldInputsReminder: { type: 'string' },
           data: { type: 'object', additionalProperties: true },
           error: {
             type: 'object',

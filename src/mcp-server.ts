@@ -96,7 +96,7 @@ export function startGhostPawMcpServer(): void {
               },
               serverInfo: {
                 name: 'ghost-paw',
-                version: '0.1.1',
+                version: '0.2.0',
               },
               instructions:
                 'GhostPaw provides non-focus-stealing background desktop automation (`agent_desktop`) and coordinate computer-use (`computer`) with multi-sub-agent parallel Neon Hollow GhostPaw cursors. Always keep `headed: false` (default) to avoid stealing window focus or moving the user\'s physical mouse.',

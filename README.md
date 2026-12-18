@@ -24,8 +24,8 @@
 1. **🔇 100% 零抢焦点后台启动与唤醒（`launch_background`）**：
    - **Windows**：通过 `ShowWindowAsync(SW_SHOWNOACTIVATE)` 与前台焦点护盾（Foreground Focus Shield）在后台静默启动或恢复最小化窗口，绝不抢夺你正在打字/点击的键盘鼠标焦点，也不改变前台窗口 Z 序。
    - **macOS (`darwin`)**：通过 `NSWorkspaceOpenConfiguration (activates = NO)` / `open -g` 在后台静默拉起或附着应用（针对 `TextEdit` 等无文档窗口应用还会自动通过后台无障碍菜单触发 `newDocument:` 并关闭干扰的文件选择框），全程保持 `isActive = 0`，不打断你的前台工作。
-2. **👻 被遮挡窗口穿透点击、输入与无感截图（`GhostPawWin32BgV4` & `ghostpaw-macos-helper`）**：
-   - **Windows**：直接向后台或被完全遮挡的窗口（`HWND` / `UIA`）投递左键单击、双击、右键、文本输入（`WM_CHAR` / `EM_REPLACESEL` / UIA `ValuePattern`）、快捷键（含 Windows 11 UWP 计算器 `CoreWindow` 零激活按键直投）与滚轮事件，并通过 DWM `PrintWindow(PW_RENDERFULLCONTENT)` 截取被遮挡窗口画面。
+2. **👻 被遮挡窗口穿透点击、输入与硬件加速无感截图（`GhostPawWin32BgV6` 常驻引擎 & `ghostpaw-macos-helper`）**：
+   - **Windows (`v0.2.0` 常驻守护进程引擎)**：采用单进程 JSONL 常驻后台引擎（`Win32BgDaemon` + Win32 Kill-on-Close Job Object + 父进程防僵尸看门狗），将单次后台动作延迟从 ~500ms 降至 **~1–20ms**；支持 100% 遮挡 Chromium/Electron 零闪烁幽灵唤醒（`BeginChromiumGhostWake`）、向后台窗口直投点击/长按（`holdMs`）/按住与 LIFO 逆序自动释放（`key_down`/`mouse_down`/`release_held_inputs`）/文本（`EM_REPLACESEL`/`ValuePattern`）/快捷键（UWP `CoreWindow` 直投）与滚轮；纯后台透传始终**零礼让**（绝不因用户在前台其他窗口打字而卡顿），并支持按需 `requireInputGap` 共享剪贴板避让、同句柄 `WindowActivityMonitor` 外部变更哨兵、`snapshot(showDiff: true)` 增量树差分，以及 **WGC (`Windows.Graphics.Capture` + D3D11 无光标硬件截图) $\rightarrow$ DWM `PrintWindow(PW_RENDERFULLCONTENT)` $\rightarrow$ 黑帧幽灵唤醒重截**三级无感截图管线。
    - **macOS (`darwin`)**：内置免编译双架构 Universal（`arm64` + `x86_64`）原生引擎 `native/darwin-universal/ghostpaw-macos-helper`，支持窗口级 `AXUIElementPerformAction(kAXPressAction)`（含 macOS 计算器按钮 `AXIdentifier` 极速通路）、`AXUIElementSetAttributeValue(kAXValueAttribute)` 后台文本直写、`CGEventPostToPid` 进程级按键/滚轮透传，以及 `_AXUIElementGetWindow` $\rightarrow$ `screencapture -l <cgWindowId> -x -o` 后台单窗口无遮挡截图。
 3. **🐾 多子智能体毫秒级同屏并发 & 霓虹镂空猫爪光标（Neon Hollow GhostPaw Cursor）**：
    - 主 Agent 与任意数量的子 Agent 可以在 **Windows** 和 **macOS** 上**同一毫秒并发操作不同的桌面窗口**，彼此零锁竞争（绕过全局 `interaction.lock`），也不干扰你的物理鼠标。
@@ -104,12 +104,13 @@ args = ["-y", "github:ShabbyWhineYear/GhostPaw", "mcp"]
 | :--- | :--- |
 | `launch` | 在后台无感启动或附着目标应用（如 `app: "calc"`, `headed: false`），不抢焦点并返回 `window_id`（`w-<id>`）。 |
 | `list_windows` | 列出当前桌面所有窗口的 `id`、`title`、`app`、`pid` 与像素边界 `bounds`。 |
-| `snapshot` | 抓取目标 `windowId` 或 `app` 的无障碍语义树（`@s1:e1`, `@s1:e2`...）与控件精确坐标。 |
-| `click` / `double_click` / `right_click` | 在后台穿透点击语义引用 `ref`（如 `"e5"`）或指定 `(x, y)` 坐标，并同步展示霓虹镂空猫爪光标与点击波纹。 |
+| `snapshot` | 抓取目标 `windowId` 或 `app` 的无障碍语义树（`@s1:e1`, `@s1:e2`...）与控件精确坐标；传入 `showDiff: true` 返回紧凑 `+`/`~`/`-` 增量差分（变更 $\ge 85\%$ 自动回退完整树）。 |
+| `click` / `double_click` / `right_click` | 在后台穿透点击语义引用 `ref`（如 `"e5"`）或指定 `(x, y)` 坐标（支持可选 `holdMs` 长按），并同步展示霓虹镂空猫爪光标与点击波纹。 |
+| `key_down` / `key_up` / `mouse_down` / `mouse_up` / `release_held_inputs` | 跨回合按住/松开键盘与鼠标键，内置 LIFO 逆序自动释放追踪器，失败/超时/进程退出时自动清理绝不卡键。 |
 | `set_value` / `type` / `clear` | 在不抢夺键盘焦点的前提下，向后台输入框或编辑器写入/清空文本。 |
 | `press` | 向后台目标窗口直接投递快捷键或按键（如 `key: "ctrl+s"`, `"cmd+s"`, `"return"`, `"escape"`）。 |
 | `scroll` | 在后台目标窗口内执行上下左右滚动（如 `direction: "down"`, `amount: 3`）。 |
-| `screenshot` | 对后台或被遮挡的目标窗口进行无感单独截图（Windows DWM `PrintWindow` / macOS `CGWindowID`）。 |
+| `screenshot` | 对后台或被遮挡的目标窗口进行无感单独截图（Windows WGC D3D11 + DWM `PrintWindow` + 黑帧幽灵唤醒 / macOS `CGWindowID`）。 |
 | `batch` | 原子化连续执行多步后台交互，并保持平滑连贯的猫爪光标轨迹动画。 |
 
 ### 多子智能体同屏并发调用示例

@@ -24,8 +24,8 @@ Traditional `computer-use` tools hijack your physical mouse cursor and force tar
 1. **🔇 100% Non-Focus-Stealing Background Launch & Activation (`launch_background`)**:
    - **Windows**: Launches or restores desktop applications in the background via `ShowWindowAsync(SW_SHOWNOACTIVATE)` + Foreground Focus Shield without ever stealing your active keyboard/mouse focus or altering your foreground Z-order.
    - **macOS (`darwin`)**: Launches or attaches to apps via `NSWorkspaceOpenConfiguration (activates = NO)` / `open -g` (plus automatic background `newDocument:` menu invocation and `Open`-panel dismissal for document-based apps like `TextEdit`) while keeping `isActive = 0` and preserving your foreground app focus.
-2. **👻 Occluded Window Passthrough Click, Type & Screenshot (`GhostPawWin32BgV4` & `ghostpaw-macos-helper`)**:
-   - **Windows**: Sends clicks, double-clicks, right-clicks, text input (`WM_CHAR` / `EM_REPLACESEL` / UIA `ValuePattern`), keystrokes (`CoreWindow` zero-activation key routing for UWP Calculator), and mouse wheel scrolling directly to background or occluded windows (`HWND` / `UIA`), and captures occluded windows via DWM `PrintWindow(PW_RENDERFULLCONTENT)`.
+2. **👻 Occluded Window Passthrough & Hardware-Accelerated Capture (`GhostPawWin32BgV6` Persistent Engine & `ghostpaw-macos-helper`)**:
+   - **Windows (`v0.2.0` Persistent Engine)**: Runs a warm persistent JSONL worker (`Win32BgDaemon` bound to a Win32 Kill-on-Close Job Object + parent-PID watchdog, cutting warm dispatch latency from ~500 ms down to **~1–20 ms** with zero orphan processes); supports zero-flicker ghost-wake for 100%-occluded Chromium/Electron windows, clicks (with optional `holdMs`), held-input primitives with LIFO reverse-order auto-release (`key_down`/`mouse_down`/`release_held_inputs`), text injection (`EM_REPLACESEL`/`ValuePattern`), UWP `CoreWindow` key passthrough, **zero-yield background execution** (never pauses while you type/mouse in another window, with opt-in `requireInputGap` only for shared global resources), per-HWND `WindowActivityMonitor`, `snapshot(showDiff: true)` incremental diffs, and a 3-tier **WGC (`Windows.Graphics.Capture` + D3D11 cursor-free) $\rightarrow$ `PrintWindow(PW_RENDERFULLCONTENT)` $\rightarrow$ black-frame GhostWake** window capture pipeline.
    - **macOS (`darwin`)**: Bundled Universal (`arm64` + `x86_64`) native engine (`native/darwin-universal/ghostpaw-macos-helper`) performs window-scoped `AXUIElementPerformAction(kAXPressAction)` (including macOS Calculator `AXIdentifier` button fast-path), `AXUIElementSetAttributeValue(kAXValueAttribute)` direct text injection, `CGEventPostToPid` background keyboard/scroll routing, and private `_AXUIElementGetWindow` $\rightarrow$ `screencapture -l <cgWindowId> -x -o` occluded window capture.
 3. **🐾 Multi-Sub-Agent Parallel Execution & Neon Hollow GhostPaw Cursor**:
    - Multiple sub-agents (plus the main agent) can operate different desktop windows **at the exact same millisecond** on both **Windows** and **macOS** without interfering with each other or with your physical mouse (zero global `interaction.lock` contention).
@@ -104,12 +104,13 @@ Add to your `mcp_config.json` (or `.cursor/mcp.json`):
 | :--- | :--- |
 | `launch` | Launch or attach to an app (`app: "calc"`, `headed: false`) in the background without stealing focus; returns `window_id` (`w-<id>`). |
 | `list_windows` | List all open desktop windows with `id`, `title`, `app`, `pid`, and `bounds`. |
-| `snapshot` | Capture the accessibility tree (`@s1:e1`, `@s1:e2`...) and element bounds of a target `windowId` or `app`. |
-| `click` / `double_click` / `right_click` | Click a semantic `ref` (e.g. `"e5"`) or explicit `(x, y)` inside `windowId` in the background while presenting the Neon Hollow GhostPaw cursor. |
+| `snapshot` | Capture the accessibility tree (`@s1:e1`, `@s1:e2`...) and element bounds of a target `windowId` or `app`; pass `showDiff: true` for compact `+`/`~`/`-` incremental diffs (auto-falls back to full tree if churn $\ge 85\%$). |
+| `click` / `double_click` / `right_click` | Click a semantic `ref` (e.g. `"e5"`) or explicit `(x, y)` inside `windowId` in the background (with optional `holdMs` press-and-hold) while presenting the Neon Hollow GhostPaw cursor. |
+| `key_down` / `key_up` / `mouse_down` / `mouse_up` / `release_held_inputs` | Hold and release keyboard keys or mouse buttons across turns with automatic LIFO reverse-order cleanup on error, timeout, or process exit. |
 | `set_value` / `type` / `clear` | Input or clear text in a background control or editor (`ref` or `x, y` + `windowId`) without stealing keyboard focus. |
 | `press` | Send keyboard shortcuts (`key: "ctrl+s"`, `"cmd+s"`, `"return"`, `"escape"`) directly to a background window. |
 | `scroll` | Scroll (`direction: "down"`, `amount: 3`) inside a background window. |
-| `screenshot` | Capture a background/occluded window (Windows DWM `PrintWindow` / macOS `CGWindowID`). |
+| `screenshot` | Capture a background/occluded window (Windows WGC D3D11 + DWM `PrintWindow` + black-frame GhostWake / macOS `CGWindowID`). |
 | `batch` | Execute a sequence of background actions atomically with continuous GhostPaw cursor animation. |
 
 ### Multi-Sub-Agent Parallel Example

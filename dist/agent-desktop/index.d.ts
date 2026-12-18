@@ -15,6 +15,11 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { ComputerImageAttachmentRef } from '../computer-use/index.js';
+import { WIN32_BG_SCRIPT_VERSION, buildWin32BgV6Script, ensureWin32BgV6Assets, Win32BgDaemon, shutdownWindowsBgDaemon, type WindowsBackgroundPointActionOptions, type WindowsBackgroundPointActionResult } from './win32-bg-daemon.js';
+import { HeldInputTracker, globalHeldInputTracker, formatHeldInputsReminder, type HeldInputKind, type HeldMouseButton, type HeldInputRecord, type HeldInputScope, type ReleaseHeldInputsResult, type HeldInputReleaseDispatcher } from './held-inputs.js';
+import { WindowActivityMonitor, globalWindowActivityMonitor, SnapshotDiffTracker, globalSnapshotDiffTracker, type WatchedWindowRecord, type WindowActivityObservation, type SnapshotDiffResult } from './window-monitor.js';
+export { WIN32_BG_SCRIPT_VERSION, buildWin32BgV6Script, ensureWin32BgV6Assets, Win32BgDaemon, shutdownWindowsBgDaemon, HeldInputTracker, globalHeldInputTracker, formatHeldInputsReminder, WindowActivityMonitor, globalWindowActivityMonitor, SnapshotDiffTracker, globalSnapshotDiffTracker, };
+export type { WindowsBackgroundPointActionOptions, WindowsBackgroundPointActionResult, HeldInputKind, HeldMouseButton, HeldInputRecord, HeldInputScope, ReleaseHeldInputsResult, HeldInputReleaseDispatcher, WatchedWindowRecord, WindowActivityObservation, SnapshotDiffResult, };
 /**
  * 彻底剥离返回对象中的 `undefined` 字段，防止 Cordis 抛出 `value is not lossless JSON`
  */
@@ -195,45 +200,6 @@ export declare function findBestRefAtPoint(x: number, y: number, sessionKey?: st
     readonly windowId?: string;
     readonly app?: string;
 }): CachedRefMeta | undefined;
-export interface WindowsBackgroundPointActionOptions {
-    readonly action: 'click' | 'left_click' | 'double_click' | 'triple_click' | 'right_click' | 'type' | 'set_value' | 'clear' | 'toggle' | 'check' | 'uncheck' | 'scroll' | 'key' | 'hotkey' | 'restore_no_activate' | 'focus_no_activate' | 'launch_background' | 'move_window_background' | 'resize_window_background' | 'hold_chromium_wake';
-    readonly x?: number;
-    readonly y?: number;
-    readonly width?: number;
-    readonly height?: number;
-    readonly holdTimeoutMs?: number;
-    readonly hasExplicitCoord?: boolean;
-    readonly text?: string;
-    readonly clearFirst?: boolean;
-    readonly pressEnter?: boolean;
-    readonly key?: string;
-    readonly direction?: 'up' | 'down' | 'left' | 'right';
-    readonly amount?: number;
-    readonly app?: string;
-    readonly windowHandle?: number;
-    readonly elementName?: string;
-    readonly elementRole?: string;
-    readonly automationId?: string;
-}
-export interface WindowsBackgroundPointActionResult {
-    readonly ok: boolean;
-    readonly method: string;
-    readonly detail: string;
-    readonly windowTitle?: string;
-    readonly elementName?: string;
-    readonly elementRole?: string;
-    readonly automationId?: string;
-    readonly hwnd?: number;
-    readonly rootHwnd?: number;
-    readonly targetClass?: string;
-    readonly ghostWake?: boolean;
-    readonly wakeMs?: number;
-    readonly screenX?: number;
-    readonly screenY?: number;
-    readonly clientX?: number;
-    readonly clientY?: number;
-    readonly error?: string;
-}
 export declare function normalizeAppQueryTokens(rawApp?: string): string[];
 export declare function matchWindowsAppCandidate(query: string | undefined, candidate: {
     readonly id?: string;
@@ -282,7 +248,7 @@ export declare function configureStarCursorOverlay(sessionId: string, options?: 
     readonly x?: number;
     readonly y?: number;
 }): Promise<AgentDesktopCliResponse>;
-export type AgentDesktopAction = 'status' | 'permissions' | 'list_apps' | 'list_windows' | 'list_displays' | 'list_surfaces' | 'open_system_surface' | 'snapshot' | 'find' | 'get' | 'is' | 'screenshot' | 'click' | 'double_click' | 'triple_click' | 'right_click' | 'set_value' | 'type' | 'clear' | 'focus' | 'select' | 'toggle' | 'check' | 'uncheck' | 'expand' | 'collapse' | 'scroll' | 'scroll_to' | 'press' | 'launch' | 'close_app' | 'focus_window' | 'resize_window' | 'move_window' | 'minimize' | 'maximize' | 'restore' | 'wait' | 'clipboard_get' | 'clipboard_set' | 'clipboard_clear' | 'batch' | 'cursor_enable' | 'cursor_disable';
+export type AgentDesktopAction = 'status' | 'permissions' | 'list_apps' | 'list_windows' | 'list_displays' | 'list_surfaces' | 'open_system_surface' | 'snapshot' | 'find' | 'get' | 'is' | 'screenshot' | 'click' | 'double_click' | 'triple_click' | 'right_click' | 'set_value' | 'type' | 'clear' | 'focus' | 'select' | 'toggle' | 'check' | 'uncheck' | 'expand' | 'collapse' | 'scroll' | 'scroll_to' | 'press' | 'key_down' | 'key_up' | 'mouse_down' | 'mouse_up' | 'release_held_inputs' | 'launch' | 'close_app' | 'focus_window' | 'resize_window' | 'move_window' | 'minimize' | 'maximize' | 'restore' | 'wait' | 'clipboard_get' | 'clipboard_set' | 'clipboard_clear' | 'batch' | 'cursor_enable' | 'cursor_disable';
 export interface AgentDesktopToolArgs {
     readonly action: AgentDesktopAction;
     /** 目标应用名称或 Bundle ID（如 "Finder", "Notepad", "微信", "WPS Office"） */
@@ -359,6 +325,17 @@ export interface AgentDesktopToolArgs {
     readonly requestPermission?: boolean;
     /** 是否强制关闭应用或强制发送快捷键 */
     readonly force?: boolean;
+    /** click / right_click 可选长按时长（毫秒，用于触发长按菜单/拖拽前按压） */
+    readonly holdMs?: number;
+    /** mouse_down / mouse_up 目标鼠标键（left|right|middle，默认 left） */
+    readonly mouseButton?: HeldMouseButton;
+    /** snapshot 时是否与该窗口上一次快照做增量差分（+ 新增 / ~ 变更 / - 移除，变化 >=85% 自动回退全量树） */
+    readonly showDiff?: boolean;
+    /**
+     * 可选共享资源避让开关（默认 false！纯后台窗口透传绝不等待或礼让用户前台鼠标/键盘；
+     * 仅在显式操作全局剪贴板或前台物理动作需要避让用户输入时设为 true）。
+     */
+    readonly requireInputGap?: boolean;
 }
 export interface AgentDesktopToolResult {
     readonly ok: boolean;
@@ -369,6 +346,8 @@ export interface AgentDesktopToolResult {
     readonly starCursorActive: boolean;
     readonly chatBubbleText?: string;
     readonly summary: string;
+    readonly activityNotice?: string;
+    readonly heldInputsReminder?: string;
     readonly data?: Record<string, unknown>;
     readonly error?: {
         readonly code?: string;
@@ -395,4 +374,3 @@ export declare function executeAgentDesktopAction(args: AgentDesktopToolArgs, ct
  * 向 Cordis 宿主注册 `agent_desktop` 工具
  */
 export declare function applyAgentDesktopTool(ctx: Context): void;
-export {};
